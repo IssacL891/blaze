@@ -12,6 +12,8 @@ const has = fixtures.has;
 const debug = std.debug;
 const mem = std.mem;
 const testing = std.testing;
+const math = std.math;
+const lang = std.lang;
 
 test "x86 native module covers every SSA opcode and rebases address patches" {
     var m: ssa.Module = .{};
@@ -138,7 +140,8 @@ test "x86 native module covers every SSA opcode and rebases address patches" {
     }
     try expect(mem.count(u8, code, "\xf0\x49\x0f\xc1") == 2);
     try expect(mem.count(u8, code, "\xf0\x49\x0f\xb1") == 4);
-    try expect(mem.count(u8, code, "\x0f\x92\xc0\x0f\xb6\xc0") == 2);
+    // Carry, borrow and unsigned comparison each materialize a zero-extended flag.
+    try expect(mem.count(u8, code, "\x0f\x92\xc0\x0f\xb6\xc0") == 3);
     for ([_][]const u8{
         "\x0f\x94\xc0\x0f\x9b\xc4\x20\xe0", // ordered equality
         "\x0f\x95\xc0\x0f\x9a\xc4\x08\xe0", // unordered or unequal
@@ -220,7 +223,7 @@ test "x86 parallel layout preserves function order and fuses single-use comparis
         try expect(p.word_idx >= c.fn_byte_offsets.items[i]);
         try expect(p.word_idx + 4 <= c.fn_byte_offsets.items[i + 1]);
     }
-    try expect(has(c.functionBytes(loop), "\x4c\x39\xd0\x0f\x84"));
+    try expect(has(c.functionBytes(loop), "\x4c\x39\xce\x0f\x84"));
 }
 
 const JitArena = @import("../jit.zig").JitArena;
@@ -377,7 +380,7 @@ test "x86 live SSE2 memchr vector boundaries scalar tail and miss" {
         try testing.expectEqual(@as(u64, i), try arena.call1(scan, @intFromPtr(&bytes)));
         bytes[i] = 0;
     }
-    try testing.expectEqual(@as(u64, std.math.maxInt(u64)), try arena.call1(scan, @intFromPtr(&bytes)));
+    try testing.expectEqual(@as(u64, math.maxInt(u64)), try arena.call1(scan, @intFromPtr(&bytes)));
 }
 
 test "x86 live eight arguments recursive call and fused cmp jcc" {
@@ -431,4 +434,411 @@ test "x86 native frames exceed IXTV1 capacity" {
         try expect(image.fn_frame_sizes.items[0] >= 65536);
     }
     try testing.expectError(error.FrameTooLarge, x.compileModule(a, &m, .sfi_x86_64_v1_strict));
+}
+
+test "x86 live integer comparison and select at signed and unsigned boundaries" {
+    if (comptime !live_x86) return error.SkipZigTest;
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    const ops = [_]ssa.Op{ .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule };
+    for (ops) |op| {
+        var b = try Builder.init(a, "choose", &.{ .u64, .u64, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        try b.sealBlock(0);
+        const lhs = try b.param(0);
+        const rhs = try b.param(1);
+        const cond = try b.cmp(op, lhs, rhs);
+        try b.ret(try b.select(.u64, cond, try b.param(2), lhs));
+        _ = try m.addFunction(a, try b.finish());
+    }
+    var arena = try publish(&m);
+    defer arena.deinit();
+    const values = [_]u64{ 0, 1, 0x7fff_ffff_ffff_ffff, 0x8000_0000_0000_0000, 0xffff_ffff_ffff_ffff };
+    const yes: u64 = 0x1234_5678_90ab_cdef;
+    for (values) |lhs| {
+        for (values) |rhs| {
+            const l: i64 = @bitCast(lhs);
+            const r: i64 = @bitCast(rhs);
+            const checks = [_]bool{ lhs == rhs, lhs != rhs, l < r, l <= r, lhs < rhs, lhs <= rhs };
+            for (checks, 0..) |take, i| {
+                try testing.expectEqual(if (take) yes else lhs, try arena.call3(@intCast(i), lhs, rhs, yes));
+            }
+        }
+    }
+    var image = try x.compileModule(a, &m, .native);
+    defer image.deinit(a);
+    const code = image.functionBytes(4);
+    try expect(has(code, "\x0f\x92\xc0\x0f\xb6\xc0")); // setb al, movzx eax, al
+    try expect(has(code, "\x49\x0f\x44\xc3")); // cmove rax, r11
+}
+
+test "x86 native loop falls through to the header and body without jump trampolines" {
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    const id = try m.addFunction(a, try sumTo());
+    for ([_]x.CodegenMode{ .native, .native_windows }) |mode| {
+        var image = try x.compileModule(a, &m, mode);
+        defer image.deinit(a);
+        const code = image.functionBytes(id);
+        try expect(!has(code, "\xe9\x00\x00\x00\x00"));
+        try expect(!has(code, "\x0f\x84\x05\x00\x00\x00\xe9"));
+    }
+    if (comptime live_x86) {
+        var arena = try publish(&m);
+        defer arena.deinit();
+        for ([_]u64{ 0, 1, 2, 127, 65535 }) |n| {
+            try testing.expectEqual(n * (n + 1) / 2, try arena.call1(id, n));
+        }
+    }
+}
+
+test "x86 native arithmetic uses allocated operands without staging through r10" {
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    var b = try Builder.init(a, "mix", &.{ .u64, .u64, .u64 }, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    try b.sealBlock(0);
+    const p = try b.param(0);
+    const q = try b.param(1);
+    const r = try b.param(2);
+    const sum = try b.add(p, q);
+    const diff = try b.sub(r, sum);
+    try b.ret(try b.bitXor(try b.mul(diff, p), q));
+    const id = try m.addFunction(a, try b.finish());
+    var image = try x.compileModule(a, &m, .native);
+    defer image.deinit(a);
+    const code = image.functionBytes(id);
+    try expect(!has(code, "\x4c\x01\xd0")); // add rax, r10
+    try expect(!has(code, "\x49\x0f\xaf\xc2")); // imul rax, r10
+    if (comptime live_x86) {
+        var arena = try publish(&m);
+        defer arena.deinit();
+        var prng = std.Random.DefaultPrng.init(912);
+        const random = prng.random();
+        for (0..1024) |_| {
+            const u = random.int(u64);
+            const v = random.int(u64);
+            const w = random.int(u64);
+            const expected = ((w -% (u +% v)) *% u) ^ v;
+            try testing.expectEqual(expected, try arena.call3(id, u, v, w));
+        }
+    }
+}
+
+test "x86 fused float equality with an adjacent false block preserves both unordered and unequal edges" {
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    var b = try builder("equal");
+    defer b.deinit();
+    const no = try b.createBlock();
+    const yes = try b.createBlock();
+    const v = try b.reinterpret(try b.param(0), .f64);
+    const two = try b.constTyped(.f64, @bitCast(@as(f64, 2)));
+    try b.branch(try b.cmp(.fcmp_eq, v, two), yes, no);
+    b.switchToBlock(no);
+    try b.sealBlock(no);
+    try b.ret(try b.constU64(0));
+    b.switchToBlock(yes);
+    try b.sealBlock(yes);
+    try b.ret(try b.constU64(1));
+    const id = try m.addFunction(a, try b.finish());
+    for ([_]x.CodegenMode{ .native, .native_windows }) |mode| {
+        var image = try x.compileModule(a, &m, mode);
+        defer image.deinit(a);
+    }
+    if (comptime live_x86) {
+        var arena = try publish(&m);
+        defer arena.deinit();
+        for ([_]f64{ 2, 3, math.nan(f64) }) |v0| {
+            try testing.expectEqual(@as(u64, @intFromBool(v0 == 2)), try arena.call1(id, @bitCast(v0)));
+        }
+    }
+}
+
+test "x86 native scalar FP chain keeps adjacent left operands in xmm0" {
+    inline for (.{ f32, f64 }) |F| {
+        const ty: ssa.IrType = if (F == f32) .f32 else .f64;
+        var m = ssa.Module{};
+        defer m.deinit(a);
+        var b = try Builder.init(a, "chain", &.{ ty, ty }, ty);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        try b.sealBlock(0);
+        const u = try b.param(0);
+        const v = try b.param(1);
+        const product = try b.fmul(u, v);
+        const root = try b.fsqrt(product);
+        const delta = try b.fsub(root, v);
+        try b.ret(try b.fdiv(delta, u));
+        const id = try m.addFunction(a, try b.finish());
+        inline for ([_]x.CodegenMode{ .native, .native_windows }) |mode| {
+            var c = try x.compileModule(a, &m, mode);
+            defer c.deinit(a);
+            if (comptime @import("builtin").cpu.arch == .x86_64) {
+                var image = try @import("../jit.zig").JitArena.load(a, &c);
+                defer image.deinit();
+                const abi: lang.CallingConvention = if (mode == .native)
+                    .{ .x86_64_sysv = .{} }
+                else
+                    .{ .x86_64_win = .{} };
+                const run = try image.getFn(*const fn (F, F) callconv(abi) F, id);
+                try testing.expectEqual(@as(F, 0.25), run(4, 1));
+                try expect(math.isNan(run(-1, 1)));
+                try expect(math.signbit(run(-1, -0.0)));
+            }
+            const prefix: u8 = if (F == f32) 0xf3 else 0xf2;
+            try expect(has(c.functionBytes(id), &.{ prefix, 0x0f, 0x59, 0xc1, prefix, 0x0f, 0x51, 0xc0 }));
+        }
+    }
+}
+
+test "x86 native scalar FP keeps shared values and stops at negation and calls" {
+    var m = ssa.Module{};
+    defer m.deinit(a);
+    var g = try Builder.init(a, "double", &.{.f64}, .f64);
+    defer g.deinit();
+    g.switchToBlock(try g.createBlock());
+    try g.sealBlock(0);
+    const param = try g.param(0);
+    try g.ret(try g.fadd(param, param));
+    const twice = try m.addFunction(a, try g.finish());
+    var b = try Builder.init(a, "boundary", &.{ .f64, .f64 }, .f64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    try b.sealBlock(0);
+    const u = try b.param(0);
+    const v = try b.param(1);
+    const product = try b.fmul(u, v);
+    const diff = try b.fsub(product, v);
+    const square = try b.fmul(diff, diff);
+    const flip = try b.fneg(square);
+    const arg = try b.fsub(flip, u);
+    const called = try b.call(twice, .f64, &.{arg});
+    try b.ret(try b.fsub(product, called));
+    const id = try m.addFunction(a, try b.finish());
+    inline for ([_]x.CodegenMode{ .native, .native_windows }) |mode| {
+        var c = try x.compileModule(a, &m, mode);
+        defer c.deinit(a);
+        if (comptime @import("builtin").cpu.arch == .x86_64) {
+            var image = try @import("../jit.zig").JitArena.load(a, &c);
+            defer image.deinit();
+            const abi: lang.CallingConvention = if (mode == .native)
+                .{ .x86_64_sysv = .{} }
+            else
+                .{ .x86_64_win = .{} };
+            const run = try image.getFn(*const fn (f64, f64) callconv(abi) f64, id);
+            try testing.expectEqual(@as(f64, 28), run(2, 3));
+            try expect(math.isNan(run(math.nan(f64), 1)));
+        }
+    }
+}
+
+test "x86 native local FP keeps shared operands across adjacent arithmetic" {
+    inline for (.{ f32, f64 }) |F| {
+        const ty: ssa.IrType = if (F == f32) .f32 else .f64;
+        var m = ssa.Module{};
+        defer m.deinit(a);
+        var b = try Builder.init(a, "local", &.{ ty, ty }, ty);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        try b.sealBlock(0);
+        const u = try b.param(0);
+        const v = try b.param(1);
+        const square = try b.fmul(u, u);
+        const second = try b.fmul(v, v);
+        const sum = try b.fadd(square, second);
+        const root = try b.fsqrt(sum);
+        const delta = try b.fsub(root, v);
+        try b.ret(try b.fdiv(delta, root));
+        const id = try m.addFunction(a, try b.finish());
+        inline for ([_]x.CodegenMode{ .native, .native_windows }) |mode| {
+            var c = try x.compileModule(a, &m, mode);
+            defer c.deinit(a);
+            if (comptime @import("builtin").cpu.arch == .x86_64) {
+                var image = try @import("../jit.zig").JitArena.load(a, &c);
+                defer image.deinit();
+                const abi: lang.CallingConvention = if (mode == .native)
+                    .{ .x86_64_sysv = .{} }
+                else
+                    .{ .x86_64_win = .{} };
+                const run = try image.getFn(*const fn (F, F) callconv(abi) F, id);
+                try testing.expectEqual(@as(F, 0.2), run(3, 4));
+                try expect(math.isNan(run(-0.0, 0)));
+                try expect(math.isNan(run(math.nan(F), 1)));
+            }
+            const code = c.functionBytes(id);
+            // The return value and the f64 incoming parameter move from xmm0 to rax.
+            try testing.expectEqual(@as(usize, if (F == f64) 2 else 1), mem.count(u8, code, "\x66\x48\x0f\x7e\xc0"));
+        }
+    }
+}
+
+test "x86 native adjacent scalar store writes exactly one field before reloading aliases" {
+    inline for (.{ f32, f64 }) |F| {
+        const ty: ssa.IrType = if (F == f32) .f32 else .f64;
+        var m = ssa.Module{};
+        defer m.deinit(a);
+        var b = try Builder.init(a, "field", &.{ .u64, .u64, ty }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        try b.sealBlock(0);
+        const ptr = try b.param(0);
+        const alias = try b.param(1);
+        const u = try b.param(2);
+        const before = try b.load64(alias, 8);
+        const square = try b.fmul(u, u);
+        if (F == f32) try b.store32(ptr, square, 8) else try b.store64(ptr, square, 8);
+        const after = try b.load64(alias, 8);
+        try b.ret(try b.add(before, after));
+        const id = try m.addFunction(a, try b.finish());
+        inline for ([_]x.CodegenMode{ .native, .native_windows }) |mode| {
+            var c = try x.compileModule(a, &m, mode);
+            defer c.deinit(a);
+            if (comptime @import("builtin").cpu.arch == .x86_64) {
+                var image = try @import("../jit.zig").JitArena.load(a, &c);
+                defer image.deinit();
+                const abi: lang.CallingConvention = if (mode == .native)
+                    .{ .x86_64_sysv = .{} }
+                else
+                    .{ .x86_64_win = .{} };
+                const run = try image.getFn(*const fn (usize, usize, F) callconv(abi) u64, id);
+                var buf = [_]u64{ 9, 0x1234567800000001, 17 };
+                const addr = @intFromPtr(&buf);
+                const result: u64 = if (F == f32) 0x1234567841100000 else 0x4022000000000000;
+                try testing.expectEqual(buf[1] +% result, run(addr, addr, 3));
+                try testing.expectEqualSlices(u64, &.{ 9, result, 17 }, &buf);
+            }
+            // SysV moves the incoming double out of xmm0 once.
+            const incoming: usize = if (F == f64 and mode == .native) 1 else 0;
+            try testing.expectEqual(incoming, mem.count(u8, c.functionBytes(id), "\x66\x48\x0f\x7e\xc0"));
+        }
+    }
+}
+
+test "x86 native adjacent loads expire scratch at a store and preserve a large offset base" {
+    var m = ssa.Module{};
+    defer m.deinit(a);
+    var b = try builder("address");
+    defer b.deinit();
+    const addr = try b.param(0);
+    const frame = try b.stackAlloc(16, 8);
+    try b.store64(frame, try b.constU64(7), 0);
+    try b.store64(frame, try b.constU64(9), 8);
+    const first = try b.load64(frame, 0);
+    const second = try b.load64(frame, 8);
+    const high = try b.load64(addr, 0x80000000);
+    try b.store64(frame, high, 8);
+    const updated = try b.load64(frame, 8);
+    const last = try b.load64(addr, 0x80000008);
+    try b.ret(try b.add(try b.add(first, second), try b.add(updated, last)));
+    const id = try m.addFunction(a, try b.finish());
+    inline for ([_]x.CodegenMode{ .native, .native_windows }) |mode| {
+        var c = try x.compileModule(a, &m, mode);
+        defer c.deinit(a);
+        if (comptime @import("builtin").cpu.arch == .x86_64) {
+            var image = try @import("../jit.zig").JitArena.load(a, &c);
+            defer image.deinit();
+            const abi: lang.CallingConvention = if (mode == .native)
+                .{ .x86_64_sysv = .{} }
+            else
+                .{ .x86_64_win = .{} };
+            const run = try image.getFn(*const fn (usize) callconv(abi) u64, id);
+            const data = [_]u64{ 15, 111 };
+            try testing.expectEqual(@as(u64, 142), run(@intFromPtr(&data) -% 0x80000000));
+        }
+    }
+}
+
+test "x86 native materializes packed float halves without copying high bits" {
+    var m = ssa.Module{};
+    defer m.deinit(a);
+    var b = try builder("packed");
+    defer b.deinit();
+    const packed_bits = try b.param(0);
+    const shift = try b.constU64(32);
+    const low = try b.reinterpret(packed_bits, .f32);
+    const high = try b.reinterpret(try b.lsr(packed_bits, shift), .f32);
+    const diff = try b.fsub(low, high);
+    try b.ret(try b.reinterpret(diff, .u64));
+    const id = try m.addFunction(a, try b.finish());
+    inline for ([_]x.CodegenMode{ .native, .native_windows }) |mode| {
+        var c = try x.compileModule(a, &m, mode);
+        defer c.deinit(a);
+        if (comptime @import("builtin").cpu.arch == .x86_64) {
+            var image = try @import("../jit.zig").JitArena.load(a, &c);
+            defer image.deinit();
+            const abi: lang.CallingConvention = if (mode == .native)
+                .{ .x86_64_sysv = .{} }
+            else
+                .{ .x86_64_win = .{} };
+            const run = try image.getFn(*const fn (u64) callconv(abi) u64, id);
+            try testing.expectEqual(@as(u64, 0xbf800000), run(0x4080000040400000));
+            try testing.expectEqual(@as(u64, 0x80000000), run(0x0000000080000000));
+        }
+    }
+}
+
+test "x86 native local FP follows the declared convention under register pressure" {
+    inline for (.{ ssa.convention.Choice.win64, ssa.convention.Choice.sysv }) |choice| {
+        var m = ssa.Module{};
+        defer m.deinit(a);
+        var b = try Builder.init(a, "pressure", &.{ .f64, .f64 }, .f64);
+        defer b.deinit();
+        b.convention = choice;
+        b.switchToBlock(try b.createBlock());
+        try b.sealBlock(0);
+        const u = try b.param(0);
+        const v = try b.param(1);
+        var values: [6]ssa.ValueId = undefined;
+        for (&values) |*item| item.* = try b.fmul(u, v);
+        var sum = try b.fadd(values[0], values[1]);
+        for (values[2..]) |value| sum = try b.fadd(sum, value);
+        try b.ret(sum);
+        const id = try m.addFunction(a, try b.finish());
+        var c = try x.compileModule(a, &m, .native);
+        defer c.deinit(a);
+        if (comptime @import("builtin").cpu.arch == .x86_64) {
+            var image = try @import("../jit.zig").JitArena.load(a, &c);
+            defer image.deinit();
+            const abi: lang.CallingConvention = if (choice == .sysv)
+                .{ .x86_64_sysv = .{} }
+            else
+                .{ .x86_64_win = .{} };
+            const run = try image.getFn(*const fn (f64, f64) callconv(abi) f64, id);
+            try testing.expectEqual(@as(f64, 36), run(2, 3));
+        }
+        try testing.expectEqual(choice == .sysv, has(c.functionBytes(id), "\x66\x0f\x6f\xf0"));
+    }
+}
+
+test "x86 native byte move zero extends after a displaced store and preserves neighboring bytes" {
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    var b = try Builder.init(a, "byte", &.{ .ptr, .u64 }, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    try b.sealBlock(0);
+    const ptr = try b.param(0);
+    const value = try b.param(1);
+    try b.store8(ptr, value, 129);
+    try b.ret(try b.load8(ptr, 129));
+    const id = try m.addFunction(a, try b.finish());
+    for ([_]x.CodegenMode{ .native, .native_windows }) |mode| {
+        var image = try x.compileModule(a, &m, mode);
+        defer image.deinit(a);
+        try expect(has(image.functionBytes(id), "\x0f\xb6"));
+    }
+    if (comptime live_x86) {
+        var arena = try publish(&m);
+        defer arena.deinit();
+        var data: [131]u8 = @splat(0x55);
+        for (0..256) |byte| {
+            try testing.expectEqual(@as(u64, byte), try arena.call2(id, @intFromPtr(&data), 0xffff_ff00 | byte));
+            try testing.expectEqual(byte, data[129]);
+            try testing.expectEqual(@as(u8, 0x55), data[128]);
+            try testing.expectEqual(@as(u8, 0x55), data[130]);
+        }
+    }
 }
