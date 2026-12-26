@@ -1411,6 +1411,7 @@ pub const BuildOptions = struct {
     freeze: ?S = null,
     sample_run: bool = false,
     goal: native.Goal = .build,
+    checked_speed: bool = false,
     /// Passes of the optimizer that the build goes without.
     without: passes.Set = .empty,
     limits: []const caps.Limit = &.{},
@@ -1471,7 +1472,8 @@ pub const BuildOptions = struct {
             switch (flag) {
                 .@"--opt" => {
                     if (has_goal) return null;
-                    o.goal = meta.stringToEnum(native.Goal, word) orelse return null;
+                    o.checked_speed = std.mem.eql(u8, word, "checked");
+                    o.goal = if (o.checked_speed) .speed else meta.stringToEnum(native.Goal, word) orelse return null;
                     has_goal = true;
                 },
                 .@"--target" => {
@@ -1510,7 +1512,7 @@ pub const BuildOptions = struct {
 
     // Only the executable depends on the goal. Retain the existing key for ordinary builds.
     fn identity(o: BuildOptions, a: A, target: Target) !S {
-        const prefix: S = switch (o.goal) {
+        const prefix: S = if (o.checked_speed) "checked " else switch (o.goal) {
             .build => "",
             inline .speed, .size => |goal| @tagName(goal) ++ " ",
         };
@@ -2313,7 +2315,10 @@ pub fn make(
         .tests = build_options.tests,
         .stored_macros = build_options.stored_macros,
         .until = build_options.until,
-        .profile = if (build_options.goal == .build or build_options.tests) .dev else .optimized,
+        .profile = if (build_options.goal == .build or build_options.tests or build_options.checked_speed)
+            .dev
+        else
+            .optimized,
     }) catch |err| {
         if (err == error.Unchanged) {
             return .{

@@ -302,7 +302,20 @@ fn loopBytes(c: *C, dest: V, unit: u8, bytes: V, source: Source, how: Manner) !v
 
 fn runBytes(c: *C, dest: V, unit: u8, bytes: V, source: Source, how: Manner, down: bool, exit: ssa.BlockId) !void {
     const b = c.b;
-    const step = try b.constU64(unit);
+    // Repeat an exact number of whole words. Preserve the access width for
+    // volatile operations, unknown lengths and fills with a partial tail.
+    const wide: ?V = blk: {
+        if (how.each or source != .fill or (unit != 1 and unit != 2 and unit != 4 and unit != 8)) break :blk null;
+        const n = known(b, bytes) orelse break :blk null;
+        if (n <= short or n % 32 != 0) break :blk null;
+        var word = known(b, source.fill) orelse break :blk null;
+        if (unit < 8) {
+            const mask = (@as(u64, 1) << @intCast(unit * 8)) - 1;
+            word = (word & mask) * (math.maxInt(u64) / mask);
+        }
+        break :blk try b.constU64(word);
+    };
+    const step = try b.constU64(if (wide != null) 32 else unit);
     const head = try b.createBlock();
     const var_id: u32 = @intCast(c.body.locals.len * lower.stride);
     try b.writeVar(var_id, b.current_block, try b.constU64(0));
@@ -319,7 +332,9 @@ fn runBytes(c: *C, dest: V, unit: u8, bytes: V, source: Source, how: Manner, dow
             try (places.Home{ .base = try b.add(base, offset), .size = unit }).load(b),
     };
     const to = try b.add(dest, offset);
-    if (how.each) {
+    if (wide) |word| {
+        inline for (0..4) |j| try (places.Home{ .base = to, .offset = 8 * j, .size = 8 }).store(b, word);
+    } else if (how.each) {
         try b.atomicStore(try values.unitType(unit), to, v);
     } else {
         try (places.Home{ .base = to, .size = unit }).store(b, v);
