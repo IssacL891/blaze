@@ -18,14 +18,14 @@ pub const Emitted = struct {
     code: []const u8,
     marks: []const Mark,
     starts: []const usize,
-    /// Ends of the `jmp rel32` of each edge; null targets the fuel exit.
+    /// Ends of the rel32 jumps for block edges; null targets the fuel exit.
     edges: []const Edge,
     /// Start of the shared fuel exit, or the end of the code.
     exit: usize,
     frame: u32,
     alignment: u32,
     landings: []const common.Landing = &.{},
-    pub const Edge = struct { end: usize, block: ?u32 };
+    pub const Edge = struct { end: usize, block: ?u32, conditional: bool = false };
 };
 
 fn regs(comptime list: []const u6) u64 {
@@ -112,7 +112,12 @@ pub fn input(
     const starts = try a.alloc(u32, e.starts.len);
     for (starts, e.starts) |*to, from| to.* = @intCast(from);
     var jumps: std.ArrayListUnmanaged(check.Jump) = .empty;
-    for (e.edges) |x| if (x.block) |target| try jumps.append(a, .{ .pos = @intCast(x.end - 5), .target = target });
+    for (e.edges) |x| {
+        if (x.block) |target| {
+            const len: usize = if (x.conditional) 6 else 5;
+            try jumps.append(a, .{ .pos = @intCast(x.end - len), .target = target });
+        }
+    }
     const List = std.ArrayListUnmanaged(check.Patch);
     var calls: List = .empty;
     var functions: List = .empty;
@@ -549,6 +554,8 @@ fn extended(r: *Reader, prefix: Prefix, lock: bool) ?Step {
         0x7f => return m.store(d, 16),
         else => {},
     };
+    if (prefix == .op16 and op == 0x7e and m.rm == NO)
+        return m.store(d, if (r.wide) 8 else 4);
     if (m.rm == NO) return null;
     const n = vec(m.rm);
     const one = Step{ .kind = .op, .rd = d, .a = n };

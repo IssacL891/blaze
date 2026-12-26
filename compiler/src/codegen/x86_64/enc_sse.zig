@@ -1,4 +1,4 @@
-//! Scalar floats live in GPRs between instructions. Both ABIs allow
+//! Scalar floats normally live in GPRs between instructions. Both ABIs allow
 //! clobbering xmm0 and xmm1 without saving them.
 const enc = @import("enc.zig");
 const ssa = @import("../../ir/ssa/mod.zig");
@@ -45,16 +45,77 @@ fn toInteger(c: anytype, unsigned: bool) !void {
     bind(c, done);
 }
 
-pub fn arithmetic(c: anytype, row: @import("../mfunc.zig").Inst) !void {
+const mir = @import("../mfunc.zig");
+
+pub fn feeds(row: mir.Inst, index: u32, next: mir.Inst) bool {
+    // Negation uses integer XOR. Never swap operands, even for add or multiply.
+    return row.fp.op != .neg and next.op == .fp and next.fp.op != .neg and
+        next.fp.bank == row.fp.bank and next.lhs == mir.VReg.of(index) and next.rhs != mir.VReg.of(index);
+}
+
+const FP = @import("../regalloc_check.zig").FP;
+const assert = @import("std").debug.assert;
+
+/// XMM2 through XMM5 are volatile on both ABIs. SysV also permits xmm6 and xmm7.
+/// Limit the window to scalar arithmetic and integer extraction in one block.
+pub const Local = struct {
+    until: [6]u32 = @splat(0),
+
+    pub fn reserve(self: *Local, c: anytype, m: *const mir.MFunc, index: u32, end: u32, clobbers: u32) ?u8 {
+        const last = c.last_use[index];
+        if (last <= index or last >= end or last - index > 32) return null;
+        const def = m.get(index);
+        assert(def.op == .fp);
+        if (def.fp.op == .neg) return null;
+        var reads: u32 = 0;
+        for (index + 1..last + 1) |i| {
+            if (c.counts.len != 0 and c.counts[i] != .ordinary) return null;
+            const use = m.get(@intCast(i));
+            // Integer extraction of another coordinate uses only GPRs.
+            // A forwarded reinterpretation may write xmm0, never xmm2-7.
+            if (use.op != .fp) switch (c.f.insts.items(.op)[i]) {
+                .reinterpret, .bit_and, .lsr => continue,
+                else => return null,
+            };
+            if (use.fp.op == .neg or use.fp.bank != def.fp.bank) return null;
+            if (use.lhs == mir.VReg.of(index)) reads += 1;
+            if (use.rhs == mir.VReg.of(index)) reads += 1;
+        }
+        if (reads != c.use_count[index]) return null;
+        for (&self.until, 2..) |*busy, r| {
+            if (clobbers >> @intCast(r) & 1 == 0) continue;
+            if (busy.* >= index) continue;
+            assert(last > index);
+            busy.* = last;
+            return @intCast(r);
+        }
+        return null;
+    }
+};
+
+fn source(c: anytype, value: mir.VReg) ?u8 {
+    const loc = c.loc[value.id()];
+    if (loc.tag != .reg or loc.val < FP) return null;
+    assert(loc.val != FP + 1);
+    assert(loc.val <= FP + 7);
+    return @intCast(loc.val - FP);
+}
+
+pub fn arithmetic(c: anytype, row: mir.Inst, dest: ?u8) !void {
     const b = c.b;
     const a = c.a;
     const single = row.fp.bank == .s;
-    try c.read(row.lhs.id(), .rax);
+    assert(row.op == .fp);
+    const lhs = source(c, row.lhs);
+    assert(row.fp.op != .neg or (lhs == null and dest == null));
+    if (lhs == null) try c.read(row.lhs.id(), .rax);
     if (row.fp.op == .neg) {
         try enc.movImmAuto(b, a, .r10, if (single) 1 << 31 else 1 << 63);
         return enc.xorReg64(b, a, .rax, .r10);
     }
-    try b.appendSlice(a, from_rax);
+    if (lhs) |r| {
+        if (r != 0) try b.appendSlice(a, &.{ 0x66, 0x0f, 0x6f, 0xc0 | r });
+    } else try b.appendSlice(a, from_rax);
     const opcode: u8 = switch (row.fp.op) {
         .add => 0x58,
         .sub => 0x5c,
@@ -63,12 +124,19 @@ pub fn arithmetic(c: anytype, row: @import("../mfunc.zig").Inst) !void {
         .sqrt => 0x51,
         .neg => unreachable,
     };
+    var rhs: u8 = 0;
     if (row.rhs != .zero) {
-        try c.read(row.rhs.id(), .r10);
-        try b.appendSlice(a, from_r10);
+        rhs = source(c, row.rhs) orelse load: {
+            try c.read(row.rhs.id(), .r10);
+            try b.appendSlice(a, from_r10);
+            break :load 1;
+        };
+        assert(rhs != 0);
     }
-    try b.appendSlice(a, &.{ if (single) 0xf3 else 0xf2, 0x0f, opcode, if (row.rhs == .zero) 0xc0 else 0xc1 });
-    try b.appendSlice(a, to_rax);
+    try b.appendSlice(a, &.{ if (single) 0xf3 else 0xf2, 0x0f, opcode, 0xc0 | rhs });
+    if (dest) |r| {
+        if (r != 0) try b.appendSlice(a, &.{ 0x66, 0x0f, 0x6f, 0xc0 | (r << 3) });
+    } else try b.appendSlice(a, to_rax);
 }
 
 pub fn emit(c: anytype, x: ssa.Inst) !void {

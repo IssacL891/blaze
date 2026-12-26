@@ -89,7 +89,7 @@ fn mem(b: Buf, a: Allocator, width: u8, op: u8, r: Reg, base: Reg, d: i32) !void
     const mode: u8 = if (d == 0 and low(base) != 5) 0 else if (fits8(d)) 1 else 2;
     if (width == 16) try b.append(a, 0x66);
     try rex(b, a, width == 64, num(r), 0, num(base), width == 8 and num(r) >= 4);
-    if (op == 0xb7) try b.append(a, 0x0f);
+    if (op == 0xb6 or op == 0xb7 or op == 0x7e) try b.append(a, 0x0f);
     try b.appendSlice(a, &.{ op, (mode << 6) | (low(r) << 3) | low(base) });
     if (low(base) == 4) try b.append(a, 0x24);
     if (mode == 1) try imm(b, a, @as(i8, @intCast(d)));
@@ -353,6 +353,10 @@ pub fn storeBase16(b: Buf, a: Allocator, r: Reg, base: Reg, d: i32) !void {
     try mem(b, a, 16, 0x89, r, base, d);
 }
 
+pub fn loadByteZero(b: Buf, a: Allocator, r: Reg, base: Reg, d: i32) !void {
+    try mem(b, a, 32, 0xb6, r, base, d);
+}
+
 pub fn loadBase8(b: Buf, a: Allocator, r: Reg, base: Reg, d: i32) !void {
     try mem(b, a, 8, 0x8a, r, base, d);
 }
@@ -365,6 +369,12 @@ pub fn sfiLoad8(b: Buf, a: Allocator, r: Reg, idx: Reg) !void {
     assert(r != idx);
     try xorReg32(b, a, r, r);
     try indexed(b, a, false, 0x8a, r, idx);
+}
+
+/// MOVD/MOVQ from xmm0, using the same ModRM and SIB layout as integer stores.
+pub fn storeScalar(b: Buf, a: Allocator, wide: bool, base: Reg, d: i32) !void {
+    try b.append(a, 0x66);
+    try mem(b, a, if (wide) 64 else 32, 0x7e, .rax, base, d);
 }
 
 pub fn storeBase64(b: Buf, a: Allocator, r: Reg, base: Reg, d: i32) !void {

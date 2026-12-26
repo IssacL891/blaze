@@ -239,8 +239,8 @@ test "rust.code x86 mixed scalar arguments, word memory and SSE on both ABIs" {
         for ([_][]const u8{
             "\x48\x0f\xbf\xc0",
             "\x48\xc1\xf8\x01",
-            "\x66\x41\x89\x42\x02",
-            "\x41\x0f\xb7\x42\x02",
+            if (mode == .native) "\x66\x41\x89\x78\x02" else "\x66\x44\x89\x43\x02",
+            if (mode == .native) "\x41\x0f\xb7\x70\x02" else "\x44\x0f\xb7\x4b\x02",
             "\x66\xf0\x41\x0f\xc1\x02",
             "\xf3\x0f\x58\xc1",
             "\x66\x0f\x6e\xc0",
