@@ -116,6 +116,7 @@ test "every x86-64 encoder is decoded with the registers that it was given" {
                         n += 1;
                     },
                     x86_enc.Cond => args[k] = .ne,
+                    bool => args[k] = vector & 1 != 0,
                     // Shift counts and narrow displacements.
                     u8, i8 => args[k] = 7,
                     u4 => args[k] = vector,
@@ -137,10 +138,14 @@ test "every x86-64 encoder is decoded with the registers that it was given" {
                 if (comptime starts(name, .{ "div", "idiv" })) extra = .{ .reads = 5, .writes = 5, .sp = false };
                 if (comptime named(name, .{"cqo"})) extra = .{ .reads = 1, .writes = 4, .sp = false };
                 if (comptime mem.endsWith(u8, name, "Cl64") or mem.endsWith(u8, name, "Cl32")) extra.reads = 2;
+                if (comptime named(name, .{"storeScalar"})) extra.reads = @as(u64, 1) << FP;
                 if (comptime named(name, .{"storeRspXmm"})) extra.reads = @as(u64, 1) << (FP + @as(u6, vector));
                 if (comptime named(name, .{"loadRspXmm"})) extra.writes = @as(u64, 1) << (FP + @as(u6, vector));
                 const isa = x86_decode.Decoder{ .code = buf.items };
                 const s = isa.decode(0);
+                if (comptime named(name, .{"storeScalar"})) {
+                    try testing.expectEqual(@as(u8, if (vector & 1 != 0) 8 else 4), s.?.width);
+                }
                 tried += 1;
                 if (!agree(name, use, given[0..n], extra, s) or s.?.next != buf.items.len) bad += 1;
             }

@@ -53,7 +53,48 @@ pub const CompiledModule = image.CompiledModule;
 pub const GlobalPatch = common.GlobalPatch;
 pub const ExternPatch = common.ExternPatch;
 
-fn memoryOp(c: *Lower, x: ssa.Inst) CodegenError!void {
+// Native scalar loads can use their allocated result even when it also
+// holds the address. MOVZX reads its address before writing the register.
+fn directMemory(c: *Lower, i: usize, x: ssa.Inst) CodegenError!bool {
+    if (c.strict) return false;
+    const store = switch (x.op) {
+        .store8, .store16, .store32, .store64 => true,
+        .load8, .load16, .load32, .load64 => false,
+        else => return false,
+    };
+    const value = c.loc[if (store) x.rhs else i];
+    if (value.tag != .reg or (!store and x.ty == .u16 and x.op != .load16 and x.op != .load8)) return false;
+    // FP3 can forward an adjacent store from xmm0. Only GPR homes
+    // may take this path. memoryOp handles the exact-width SSE store.
+    if (value.val >= Config.MAX_REGS) return false;
+    const data = reg(value);
+    const addr = c.loc[x.lhs];
+    const off = if (store) x.aux else x.rhs;
+    const base: Reg, const displacement: u64 = switch (addr.tag) {
+        .reg => .{ reg(addr), off },
+        // Incoming arguments may be relative to rbp after stack realignment.
+        .stack_obj => if (addr.val < c.frame)
+            .{ .rsp, @as(u64, addr.val) + off }
+        else
+            return false,
+        else => return false,
+    };
+    const d = math.cast(i32, displacement) orelse return false;
+    switch (x.op) {
+        .load8 => try enc.loadByteZero(c.b, c.a, data, base, d),
+        .load16 => try enc.loadBase16(c.b, c.a, data, base, d),
+        .load32 => try enc.loadBase32(c.b, c.a, data, base, d),
+        .load64 => try enc.loadBase64(c.b, c.a, data, base, d),
+        .store8 => try enc.storeBase8(c.b, c.a, data, base, d),
+        .store16 => try enc.storeBase16(c.b, c.a, data, base, d),
+        .store32 => try enc.storeBase32(c.b, c.a, data, base, d),
+        .store64 => try enc.storeBase64(c.b, c.a, data, base, d),
+        else => unreachable,
+    }
+    return true;
+}
+
+fn memoryOp(c: *Lower, x: ssa.Inst, prev: ?u32, next: *?u32) CodegenError!void {
     const b = c.b;
     const a = c.a;
     switch (x.op) {
@@ -89,14 +130,24 @@ fn memoryOp(c: *Lower, x: ssa.Inst) CodegenError!void {
         if (off > size or width > size - off) return error.UnconfinedMemForbiddenInSfi;
         base = .rsp;
         disp = obj + @as(i32, @intCast(off));
+    } else if (off <= math.maxInt(i32) and c.loc[x.lhs].tag == .reg) {
+        base = reg(c.loc[x.lhs]);
+        disp = @intCast(off);
     } else {
-        try c.read(x.lhs, base);
+        if (prev != x.lhs) try c.read(x.lhs, base);
         // x86 sign-extends disp32, while SSA offsets are unsigned.
         if (off > math.maxInt(i32)) {
             try enc.movImm32(b, a, .r11, off);
             try enc.addReg64(b, a, base, .r11);
-        } else disp = @intCast(off);
+        } else {
+            disp = @intCast(off);
+            // Loads only touch rax and write their result directly to its
+            // allocated home. Stores and large displacements expire r10.
+            if (!store and c.loc[x.lhs].tag == .spill) next.* = x.lhs;
+        }
     }
+    if (store and !c.strict and c.loc[x.rhs].tag == .reg and c.loc[x.rhs].val == regalloc_check.FP)
+        return enc.storeScalar(b, a, x.op == .store64, base, disp);
     if (store) try c.read(x.rhs, .rax);
     switch (x.op) {
         .load8 => {
@@ -135,6 +186,36 @@ fn selectScalar(a: Allocator, f: *const ssa.Function) !mir.MFunc {
         }
     }
     return m;
+}
+
+// A two-address instruction can write its assigned register directly. If that
+// register still holds the right operand, only a commutative operation may swap.
+fn registerBinary(c: *Lower, i: usize, x: ssa.Inst) CodegenError!bool {
+    if (x.ty != .u64 or c.strict or c.loc[i].tag != .reg) return false;
+    const emit = switch (x.op) {
+        .add => &enc.addReg64,
+        .sub => &enc.subReg64,
+        .mul => &enc.imulReg64,
+        .bit_and => &enc.andReg64,
+        .bit_or => &enc.orReg64,
+        .bit_xor => &enc.xorReg64,
+        else => return false,
+    };
+    if (c.loc[x.lhs].tag != .reg or c.loc[x.rhs].tag != .reg) return false;
+    if (x.op != .mul and c.f.insts.items(.op)[x.rhs] == .const_u64) return false;
+    const dst = reg(c.loc[i]);
+    const lhs = reg(c.loc[x.lhs]);
+    const rhs = reg(c.loc[x.rhs]);
+    // XOR of a register with itself decodes as a constant, losing its operand proof.
+    if (x.op == .bit_xor and lhs == rhs) return false;
+    if (dst == rhs and dst != lhs) {
+        if (x.op == .sub) return false;
+        try emit(c.b, c.a, dst, lhs);
+    } else {
+        if (dst != lhs) try enc.movReg64(c.b, c.a, dst, lhs);
+        try emit(c.b, c.a, dst, rhs);
+    }
+    return true;
 }
 
 fn emitAlu(c: *Lower, row: mir.Inst) CodegenError!void {
@@ -284,6 +365,11 @@ fn instruction(c: *Lower, i: usize, x: ssa.Inst) CodegenError!void {
         .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => {
             const cc = condition(x.op).?;
             try enc.cmpReg64(b, a, .rax, .r10);
+            if (!c.strict) {
+                // SETcc only writes AL. Zero-extend the boolean into the whole result.
+                try b.appendSlice(a, &.{ 0x0f, 0x90 | @as(u8, @backingInt(cc)), 0xc0 });
+                return b.appendSlice(a, "\x0f\xb6\xc0"); // movzx eax, al
+            }
             try enc.movImm32(b, a, .rax, 1);
             try enc.jccRel8(b, a, cc, 5);
             try enc.movImm32(b, a, .rax, 0);
@@ -291,6 +377,11 @@ fn instruction(c: *Lower, i: usize, x: ssa.Inst) CodegenError!void {
         .select => {
             try c.read(x.aux, .r11);
             try enc.testReg64(b, a, .rax, .rax);
+            if (!c.strict) {
+                // MOV preserves the flags from TEST. Both arms are already in registers.
+                try enc.movReg64(b, a, .rax, .r10);
+                return b.appendSlice(a, "\x49\x0f\x44\xc3"); // cmove rax, r11
+            }
             try enc.jccRel8(b, a, .ne, 5);
             try enc.movReg64(b, a, .rax, .r11);
             try enc.jmpRel8(b, a, 3);
@@ -509,6 +600,7 @@ const Lower = struct {
     strict: bool,
     mode: CodegenMode,
     use_count: []const u32 = &.{},
+    last_use: []const u32 = &.{},
     counts: []Scan = &.{},
     /// Of the first saved register from RBP, which realigning SP leaves where the unwinder finds it.
     save_base: i32 = 0,
@@ -517,7 +609,7 @@ const Lower = struct {
     has_syscall: bool = false,
     refs: *ArrayListUnmanaged(Relocation),
     landings: *ArrayListUnmanaged(common.Landing),
-    loc: []const Loc = &.{},
+    loc: []Loc = &.{},
     edges: ArrayListUnmanaged(Edge) = .empty,
     frame: i32 = 0,
     alignment: u32 = 16,
@@ -651,6 +743,7 @@ const Lower = struct {
         ) - @as(i32, @intCast(frame));
         c.vector_base = home + allocation.outgoing_bytes + saves;
         c.use_count = allocation.use_count;
+        c.last_use = allocation.alive.last;
         c.loc = allocation.locs;
         c.saves = allocation.saved_callee[0..allocation.saved_callee_len];
         c.frame = @intCast(frame);
@@ -762,8 +855,10 @@ const Lower = struct {
         try c.edges.append(c.tmp, .{ .end = c.b.items.len, .block = to });
     }
 
-    fn edge(c: *Lower, from: usize, to: u32) !void {
+    fn edge(c: *Lower, from: usize, to: u32, last: bool) !void {
         try c.carry(from, to);
+        // Only the last edge can fall through. Another edge may still need its own phi moves.
+        if (!c.strict and last and to == from + 1) return;
         if (c.strict and to <= from) {
             c.fuel = true;
             try enc.sfiSubFuel(c.b, c.a, 1);
@@ -834,7 +929,11 @@ const Lower = struct {
         for (lowering.f.blocks.items, 0..) |blk, block_id| {
             starts[block_id] = machine_code.items.len;
             var fused: ?Cond = null;
+            var local_fp: floats.Local = .{};
+            var loaded_base: ?u32 = null;
             for (blk.inst_start..blk.inst_end) |inst_index| {
+                const prev = loaded_base;
+                loaded_base = null;
                 const ssa_inst = lowering.f.insts.get(inst_index);
                 // The `ret` of a tail call is the jump of its call, and the check reads both as one.
                 if (check.on and
@@ -874,10 +973,16 @@ const Lower = struct {
                 {
                     fused = condition(ssa_inst.op);
                     if (fused != null) {
-                        try lowering.read(ssa_inst.lhs, .rax);
-                        try lowering.read(ssa_inst.rhs, .r10);
-                        try scalar.signed(lowering, ssa_inst);
-                        try enc.cmpReg64(machine_code, a, .rax, .r10);
+                        const lhs = lowering.loc[ssa_inst.lhs];
+                        const rhs = lowering.loc[ssa_inst.rhs];
+                        if (lhs.tag == .reg and rhs.tag == .reg and lowering.f.insts.items(.ty)[ssa_inst.lhs] != .u16) {
+                            try enc.cmpReg64(machine_code, a, reg(lhs), reg(rhs));
+                        } else {
+                            try lowering.read(ssa_inst.lhs, .rax);
+                            try lowering.read(ssa_inst.rhs, .r10);
+                            try scalar.signed(lowering, ssa_inst);
+                            try enc.cmpReg64(machine_code, a, .rax, .r10);
+                        }
                         continue;
                     }
                     fused = try floats.compare(lowering, ssa_inst);
@@ -890,18 +995,58 @@ const Lower = struct {
                     }
                     continue;
                 }
+                if (try registerBinary(lowering, inst_index, ssa_inst)) continue;
                 const selected = if (lowering.strict)
                     arithmetic(lowering.f, @intCast(inst_index)) orelse mir.Inst{ .op = .expand }
                 else
                     machine.get(@intCast(inst_index));
+                // A bit reinterpretation feeding only the next left operand can
+                // materialize into xmm0. Keep the f32 zero extension.
+                if (!lowering.strict and ssa_inst.op == .reinterpret and
+                    (ssa_inst.ty == .f32 or ssa_inst.ty == .f64) and
+                    lowering.f.insts.items(.ty)[ssa_inst.lhs] == .u64 and
+                    lowering.use_count[inst_index] == 1 and inst_index + 1 < blk.inst_end and
+                    (lowering.counts.len == 0 or lowering.counts[inst_index + 1] == .ordinary))
+                {
+                    const use = machine.get(@intCast(inst_index + 1));
+                    if (use.op == .fp and use.fp.op != .neg and use.lhs.id() == inst_index and
+                        use.rhs != use.lhs and (use.fp.bank == .s) == (ssa_inst.ty == .f32))
+                    {
+                        try lowering.read(ssa_inst.lhs, .rax);
+                        if (ssa_inst.ty == .f32) try enc.movReg32(machine_code, a, .rax, .rax);
+                        try machine_code.appendSlice(a, "\x66\x48\x0f\x6e\xc0");
+                        lowering.loc[inst_index] = .{ .tag = .reg, .val = regalloc_check.FP };
+                        continue;
+                    }
+                }
                 if (selected.op == .fp) {
                     if (lowering.strict) return error.UnsupportedOp;
-                    try floats.arithmetic(lowering, selected);
+                    // Only the very next instruction in this block may consume xmm0.
+                    // Other local results need their own register until their last read.
+                    const index: u32 = @intCast(inst_index);
+                    const next = index + 1;
+                    const adjacent = lowering.use_count[index] == 1 and next < blk.inst_end and
+                        (lowering.counts.len == 0 or lowering.counts[next] == .ordinary);
+                    const forward = adjacent and (floats.feeds(selected, index, machine.get(next)) or
+                        (selected.fp.op != .neg and lowering.f.insts.items(.rhs)[next] == index and
+                            lowering.f.insts.items(.op)[next] == (if (ssa_inst.ty == .f32)
+                                ssa.Op.store32
+                            else
+                                ssa.Op.store64)));
+                    const dest: ?u8 = if (forward)
+                        0
+                    else
+                        local_fp.reserve(lowering, &machine, index, blk.inst_end, lowering.row().clobbers.fp);
+                    try floats.arithmetic(lowering, selected, dest);
+                    if (dest) |r| {
+                        lowering.loc[index] = .{ .tag = .reg, .val = regalloc_check.FP + r };
+                        continue;
+                    }
                 } else if (selected.op != .expand) {
                     try emitAlu(lowering, selected);
                 } else switch (ssa_inst.op) {
                     .block, .param, .nop, .argument_area, .stack_alloc, .phi => continue,
-                    .jump => try lowering.edge(block_id, ssa_inst.aux),
+                    .jump => try lowering.edge(block_id, ssa_inst.aux, true),
                     .unwind => {
                         if (lowering.strict) return error.UnsupportedOp;
                         try lowering.carry(block_id, ssa_inst.aux);
@@ -931,10 +1076,27 @@ const Lower = struct {
                             try enc.jccRel32(machine_code, a, .e, 0);
                         }
                         const end = machine_code.items.len;
-                        try lowering.edge(block_id, ssa_inst.rhs);
+                        // Branch straight to a false block with no incoming moves. Floating-point
+                        // equality and inequality keep their local parity branches for NaNs.
+                        const other = lowering.f.blocks.items[ssa_inst.aux];
+                        if (!lowering.strict and unordered_false == null and ssa_inst.aux != block_id + 1 and
+                            lowering.f.insts.items(.op)[ssa_inst.lhs] != .fcmp_ne and
+                            lowering.f.insts.items(.op)[other.inst_start + 1] != .phi)
+                        {
+                            try lowering.edges.append(lowering.tmp, .{
+                                .end = end,
+                                .block = ssa_inst.aux,
+                                .conditional = true,
+                            });
+                            try lowering.edge(block_id, ssa_inst.rhs, true);
+                            continue;
+                        }
+                        try lowering.edge(block_id, ssa_inst.rhs, false);
                         try patch(machine_code, end, machine_code.items.len);
                         if (unordered_false) |site| try patch(machine_code, site, machine_code.items.len);
-                        try lowering.edge(block_id, ssa_inst.aux);
+                        // Fused equality has two local jumps to the false edge (JP and JNE).
+                        // Keep their join inside the branch instead of at the next block.
+                        try lowering.edge(block_id, ssa_inst.aux, unordered_false == null);
                     },
                     .trap => try machine_code.appendSlice(a, "\x0f\x0b"),
                     .ret => {
@@ -979,7 +1141,10 @@ const Lower = struct {
                     .sfi_load64,
                     .sfi_store8,
                     .sfi_store64,
-                    => try memoryOp(lowering, ssa_inst),
+                    => {
+                        if (try directMemory(lowering, inst_index, ssa_inst)) continue;
+                        try memoryOp(lowering, ssa_inst, prev, &loaded_base);
+                    },
                     .fcmp_eq,
                     .fcmp_ne,
                     .fcmp_lt,
@@ -990,7 +1155,10 @@ const Lower = struct {
                     .i64_to_f64,
                     .f64_to_u64,
                     .f64_to_i64,
-                    => if (lowering.strict) return error.UnsupportedOp else try floats.emit(lowering, ssa_inst),
+                    => if (lowering.strict)
+                        return error.UnsupportedOp
+                    else
+                        try floats.emit(lowering, ssa_inst),
                     .adds_c, .subs_b, .atomic_fence => if (lowering.strict)
                         return error.UnsupportedOp
                     else

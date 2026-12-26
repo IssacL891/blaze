@@ -885,3 +885,35 @@ fn replay(a: A, target: executable.Target, input: *const ssa.Module, bytes: []co
     const image = try emit(a, target, &m, .build);
     try t.expectEqualSlices(u8, file, try image.link(a, entry.?, "start"));
 }
+
+test "rust.mono final speed cleanup survives reuse and invalidates on a changed divisor" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory = heap.ArenaAllocator.init(t.allocator);
+    defer memory.deinit();
+    const a = memory.allocator();
+    var session: Session = .{
+        .io = t.io,
+        .home = try tmp.dir.realPathFileAlloc(t.io, ".", a),
+        .target = "x86_64_linux",
+        .cpu = .{},
+        .options = .{ .name = "divide", .goal = .speed },
+    };
+    defer session.deinit();
+    for ([_]u64{ 7, 7, 11, 11 }, 0..) |denominator, i| {
+        var m: ssa.Module = .{};
+        var leaf = try ssa.SsaBuilder.init(a, "divide", &.{.u64}, .u64);
+        defer leaf.deinit();
+        leaf.switchToBlock(try leaf.createBlock());
+        try leaf.ret(try leaf.udiv(try leaf.param(0), try leaf.constU64(denominator)));
+        _ = try m.addFunction(a, try leaf.finish());
+        session.hits = 0;
+        const saved_view = try optimizeCached(a, t.allocator, &m, .speed, true, &session);
+        const fresh = try optimizeCached(a, t.allocator, &m, .speed, true, null);
+        try ssa.validateModule(a, &saved_view);
+        try t.expectEqual(ssa.digest.of(&fresh.functions.items[0]), ssa.digest.of(&saved_view.functions.items[0]));
+        // The first local round and the final division lowering are both reusable.
+        if (i % 2 == 1) try t.expect(session.hits >= 2) else try t.expectEqual(0, session.hits);
+    }
+}

@@ -1183,6 +1183,23 @@ pub fn For(comptime Isa: type) type {
             c.write(s.rd, cell);
         }
 
+        // Adjacent fields of a stack object have the same dependency bit.
+        // For a single x86 scalar access check the exact field too, otherwise
+        // exchanging the sources of two direct loads can go unnoticed.
+        fn checkField(c: *Self, s: Step, offset: i64) Error!void {
+            if (!c.in.abi.x86 or c.block == NONE or c.last != c.first + 1) return;
+            const off = switch (c.ops[c.first]) {
+                .load8, .load16, .load32, .load64 => c.rhs[c.first],
+                .store8, .store16, .store32, .store64 => c.aux[c.first],
+                else => return,
+            };
+            const base = c.lhs[c.first];
+            if (c.ops[base] != .stack_alloc) return;
+            const start = c.objectAt(base) orelse return;
+            if (offset != start + off or s.width != c.ops[c.first].accessWidth())
+                return c.fail(.wrong_value, s.base, base, .junk);
+        }
+
         fn load(c: *Self, s: Step) Error!void {
             // Only the peephole makes these, and it comes later.
             if (s.signed) return c.fail(.unsupported, NONE, NONE, .junk);
@@ -1208,6 +1225,7 @@ pub fn For(comptime Isa: type) type {
                     continue;
                 }
                 if (c.object(o, s.width)) |bit| {
+                    try c.checkField(s, o);
                     try c.addressed(s, bit);
                     var cell = c.temp(bit | old, @intCast(k));
                     if (s.width == 8 and c.ops[c.last - 1] == .ret) {
@@ -1258,6 +1276,7 @@ pub fn For(comptime Isa: type) type {
                         try c.setSlot(at_slot, cell);
                         continue;
                     };
+                    try c.checkField(s, o);
                     // A store through an argument area ends what its slot held.
                     if (c.slotOf(o)) |at_slot| try c.setSlot(at_slot, .junk);
                     if (c.ops[c.first] == .call or c.ops[c.first] == .call_indirect) {

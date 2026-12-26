@@ -46,13 +46,19 @@ pub const Session = struct {
         r.store = try .openPack(r.arena.allocator(), s.io, s.home, s.options, s.target, s.cpu, m, index);
     }
 
-    fn take(context: *anyopaque, a: A, i: usize, f: *F) !bool {
-        return of(context).round.?.take(a, i, f);
+    fn take(context: *anyopaque, a: A, i: usize, f: *F, settled: bool) !bool {
+        return of(context).round.?.take(a, i, f, settled);
     }
 
     fn close(context: *anyopaque, m: *const ssa.Module) !void {
         const s = of(context);
         try s.round.?.store.publish(m.functions.items, encode);
+        if (@import("../accel/platform.zig").timing()) {
+            const store = s.round.?.store;
+            var asked: usize = 0;
+            for (store.keys) |key| asked += @intFromBool(key != null);
+            std.debug.print("optimizer hits {d}/{d} {s}\n", .{ store.hits, asked, store.paths[0] });
+        }
         s.hits += s.round.?.store.hits;
         s.deinit();
     }
@@ -65,14 +71,22 @@ const Round = struct {
     layout: bool,
     module: *const ssa.Module,
 
-    fn take(c: *Round, a: A, i: usize, f: *F) !bool {
+    fn take(c: *Round, a: A, i: usize, f: *F, settled: bool) !bool {
         if (f.machine != null or f.insts.len == 0) return false;
         var h = std.crypto.hash.sha2.Sha256.init(.{});
         var input = f.*;
         input.name = "";
         digest.add(&h, input);
         digest.add(&h, c.layout);
+        // A settled function only runs loop cleanup. Other functions can also
+        // identify a temporary copy by the name behind an external address.
+        digest.add(&h, settled);
         for (f.insts.items(.op), 0..) |op, id| {
+            if (op == .extern_addr) {
+                const symbol = f.insts.items(.lhs)[id];
+                if (symbol >= c.module.extern_syms.items.len) return false;
+                digest.add(&h, c.module.extern_syms.items[symbol]);
+            }
             if (op == .str_ptr or op == .global_addr) digest.add(&h, c.module.constant(f.insts.get(id)));
         }
         if (c.store.options.goal == .speed) {
