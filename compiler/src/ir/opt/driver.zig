@@ -25,7 +25,7 @@ pub const Kept = struct {
         /// Before the workers of a round start.
         open: *const fn (*anyopaque, round: usize, *const Module, ssa.CalleeFacts, layout: bool) anyerror!void,
         /// From any worker, once for each function. True if `f` now is the result.
-        take: *const fn (*anyopaque, Allocator, function: usize, f: *Function) anyerror!bool,
+        take: *const fn (*anyopaque, Allocator, function: usize, f: *Function, settled: bool) anyerror!bool,
         /// After the last worker, unless one failed.
         close: *const fn (*anyopaque, *const Module) anyerror!void,
     },
@@ -82,7 +82,8 @@ fn each(
             const f = &self.module.functions.items[i];
             const output = self.output.allocator();
             const trace = Trace.at(self.module.traces, i);
-            if (self.round.kept) |kept| if (try kept.calls.take(kept.context, output, i, f)) return;
+            const settled = if (self.round.settled) |s| s[i] else false;
+            if (self.round.kept) |kept| if (try kept.calls.take(kept.context, output, i, f, settled)) return;
             if (goal == .compact) return pipeline.compact(output, f, scratch.allocator(), trace);
             if (self.round.borrowed) f.* = try f.clone(output);
             const level = if (goal == .dev) .dev else .release;
@@ -96,7 +97,7 @@ fn each(
                     .layout = self.round.layout,
                     .last = self.round.last,
                     .vectors = self.round.vectors,
-                    .settled = if (self.round.settled) |s| s[i] else false,
+                    .settled = settled,
                     .module = self.module,
                 },
                 trace,
@@ -278,6 +279,10 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
     const again = mem.findScalar(bool, changes[0..module.functions.items.len], true) != null;
     if (pending == null and again) {
         total.merge(try each(.release, allocator, module, changes[0..module.functions.items.len], team, .{
+            // Final cleanup has different passes. Keep one separate pack regardless of
+            // how many inlining rounds preceded it.
+            .kept = opts.kept,
+            .round = std.math.maxInt(usize),
             .settled = settled,
             .layout = opts.hot_cold_layout,
             .vectors = opts.vectors,
