@@ -1,0 +1,136 @@
+name: Swarm benchmark preflight
+on:
+  push:
+    branches:
+      - experiment/swarm-20261230-preflight
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  qualify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/zig
+        with:
+          bootstrap: 'off'
+      - uses: ./.github/actions/library
+        with:
+          cache: 'false'
+      - name: Full unchanged-source correctness and tools
+        working-directory: compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          uname -a
+          lscpu
+          free -h
+          df -h .
+          export BLAZE_TEST_JOBS=2 BLAZE_JOBS=2 BLAZE_TEST_TIMES=1 BLAZE_SEED=1 BLAZE_EDIT_FUEL=160 GITHUB_RUN_ID=0
+          /usr/bin/time -v zig build test -Dstrip=true -j2 --summary all
+      - name: Build optimized compiler and pinned Cargo reference
+        working-directory: compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          zig build user -j2 --summary all
+          rustup toolchain install nightly-2026-10-27 --profile minimal
+          rustc +nightly-2026-10-27 --version
+          cargo +nightly-2026-10-27 --version
+      - name: Same-host Rust build, test and executable qualification
+        shell: bash
+        run: |
+          set -euo pipefail
+          export BLAZE_BIN="$PWD/compiler/zig-out/bin/blaze-user"
+          export BLAZE_JOBS=2 BLAZE_TEST_JOBS=2 CARGO_BUILD_JOBS=2
+          export BENCH_ROOT="$RUNNER_TEMP/swarm-reference"
+          python3 - <<'PY'
+          import os, pathlib, subprocess, shutil, time, json, statistics, resource
+          root=pathlib.Path(os.environ['BENCH_ROOT'])
+          root.mkdir()
+          blaze=os.environ['BLAZE_BIN']
+          library=pathlib.Path(os.environ['BLAZE_STD'])
+          original_home=pathlib.Path.home()
+          env0=os.environ.copy()
+          env0['RUSTUP_HOME']=str(original_home/'.rustup')
+          env0['CARGO_HOME']=str(original_home/'.cargo')
+          manifest='''[package]
+          name = "fixture"
+          version = "0.1.0"
+          edition = "2021"
+          [profile.release]
+          overflow-checks = true
+          '''
+          source='''fn kernel(n: usize, seed: u64) -> u64 {
+              let mut v = Vec::with_capacity(n);
+              let mut x = seed;
+              for _ in 0..n {
+                  x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                  v.push(x);
+              }
+              v.sort_unstable();
+              let mut result = 0u64;
+              for value in v {
+                  result = result.rotate_left(7) ^ value;
+              }
+              result.wrapping_add(17)
+          }
+          fn main() {
+              let count = std::env::args().nth(1).unwrap().parse::<usize>().unwrap();
+              println!("{}", kernel(count, 7));
+          }
+          #[test]
+          fn small() {
+              assert_eq!(kernel(0, 7), 17);
+              assert_eq!(kernel(1, 7), 7655465419508447821);
+          }
+          '''
+          # Independent reference for single-element wrapping recurrence.
+          expected=(7*6364136223846793005+1442695040888963407+17) % (1<<64)
+          source=source.replace('7655465419508447821',str(expected))
+          def timed(label, args, cwd, env):
+              before=resource.getrusage(resource.RUSAGE_CHILDREN)
+              t=time.perf_counter()
+              p=subprocess.run(args,cwd=cwd,env=env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,timeout=600)
+              wall=time.perf_counter()-t
+              after=resource.getrusage(resource.RUSAGE_CHILDREN)
+              print(json.dumps({'label':label,'wall_s':wall,'cpu_s':after.ru_utime+after.ru_stime-before.ru_utime-before.ru_stime,'peak_child_rss_kib_cumulative':after.ru_maxrss,'exit':p.returncode}),flush=True)
+              if p.returncode: print(p.stdout); raise SystemExit(p.returncode)
+              return p.stdout.strip()
+          for run in range(3):
+              outputs={}
+              originals={}
+              for kind in (('cargo','blaze') if run%2==0 else ('blaze','cargo')):
+                  path=root/f'{run}-{kind}'
+                  (path/'src').mkdir(parents=True)
+                  (path/'Cargo.toml').write_text(manifest)
+                  f=path/'src/main.rs'; f.write_text(source)
+                  env=env0.copy()
+                  if kind=='cargo':
+                      exe=path/'target/release/fixture'
+                      build=['cargo','+nightly-2026-10-27','build','--release','--offline']
+                      tests=['cargo','+nightly-2026-10-27','test','--release','--offline']
+                  else:
+                      home=path/'isolated-home'
+                      lib=home/'.blaze/library'/library.parent.name/'library'
+                      lib.parent.mkdir(parents=True)
+                      shutil.copytree(library,lib)
+                      env.update(HOME=str(home),BLAZE_STD=str(lib))
+                      exe=path/'app'
+                      build=[blaze,'build','--opt','speed','-o',str(exe)]
+                      tests=[blaze,'test','--opt','speed']
+                  timed(f'{run}/{kind}/cold',build,path,env)
+                  timed(f'{run}/{kind}/unchanged',build,path,env)
+                  originals[kind]=timed(f'{run}/{kind}/runtime',[str(exe),'2000000'],path,env)
+                  timed(f'{run}/{kind}/tests',tests,path,env)
+                  f.write_text(source.replace('result.wrapping_add(17)','result.wrapping_add(18)').replace('kernel(0, 7), 17','kernel(0, 7), 18').replace(str(expected),str(expected+1)))
+                  timed(f'{run}/{kind}/incremental',build,path,env)
+                  outputs[kind]=timed(f'{run}/{kind}/runtime-edited',[str(exe),'2000000'],path,env)
+                  print(json.dumps({'label':f'{run}/{kind}/binary','bytes':exe.stat().st_size}),flush=True)
+                  assert (int(outputs[kind])-int(originals[kind])) % (1<<64)==1
+              assert originals['cargo']==originals['blaze'] and outputs['cargo']==outputs['blaze']
+          print('SWARM_REFERENCE_QUALIFIED',flush=True)
+          PY
