@@ -1,0 +1,97 @@
+diff --git a/compiler/src/project/loaded.zig b/compiler/src/project/loaded.zig
+index a33c462..58fb046 100644
+--- a/compiler/src/project/loaded.zig
++++ b/compiler/src/project/loaded.zig
+@@ -63,22 +63,24 @@ fn slice(bytes: S, at: u64, len: u64) ?S {
+ fn absent(a: A, io: Io, root: S, bytes: S, more: ?S) !?*const system.Library {
+     const need = try needs(a, bytes) orelse return null;
+     if (need.libraries.len == 0) return null;
+-    // The loader's own list has folders that only one system knows. It names files by their path and ends each with a
+-    // zero.
+-    const list = Io.Dir.cwd().readFileAlloc(
+-        io,
+-        try mem.concat(a, u8, &.{ root, "/etc/ld.so.cache" }),
+-        a,
+-        .limited(64 << 20),
+-    ) catch |err| switch (err) {
+-        error.OutOfMemory => return err,
+-        else => "",
+-    };
++    var known: ?S = null;
+     next: for (need.libraries) |l| {
+-        if (mem.find(u8, list, try std.fmt.allocPrint(a, "/{s}\x00", .{l.file})) != null) continue;
+         for (folders(need.machine)) |dir| if (try there(a, io, &.{ root, dir, "/", l.file })) continue :next;
+         var each = mem.tokenizeAny(u8, more orelse "", ":;");
+         while (each.next()) |dir| if (try there(a, io, &.{ dir, "/", l.file })) continue :next;
++        // The loader's own list has folders that only one system knows. It names files by their path and ends each with
++        // a zero. It is read once, and only for a library that is in none of the usual folders.
++        const list = known orelse Io.Dir.cwd().readFileAlloc(
++            io,
++            try mem.concat(a, u8, &.{ root, "/etc/ld.so.cache" }),
++            a,
++            .limited(64 << 20),
++        ) catch |err| switch (err) {
++            error.OutOfMemory => return err,
++            else => "",
++        };
++        known = list;
++        if (mem.find(u8, list, try std.fmt.allocPrint(a, "/{s}\x00", .{l.file})) != null) continue;
+         return l;
+     }
+     return null;
+@@ -109,6 +111,32 @@ fn say(w: *Io.Writer, program: S, l: *const system.Library) !void {
+     );
+ }
+ 
++test "project.loaded a library that only the loader's list names is not missing" {
++    const t = std.testing;
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var tmp = t.tmpDir(.{});
++    defer tmp.cleanup();
++    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
++    const code: [16]u8 = @splat(0);
++    const bytes = try @import("../codegen/elf64.zig").emitLinkedElf(a, .x86_64, .{
++        .code = &code,
++        .extern_syms = &.{ "exit", "snd_pcm_open", "libudev.so.1!udev_new" },
++        .libraries = &.{ "libasound.so.2", "libGL.so.1" },
++    });
++    const libraries = (try needs(a, bytes)).?.libraries;
++    try t.expectEqual(2, libraries.len);
++    try tmp.dir.createDirPath(t.io, "etc");
++    var list: S = "";
++    for (libraries) |l| {
++        try t.expectEqualStrings(l.file, (try absent(a, t.io, root, bytes, null)).?.file);
++        list = try std.fmt.allocPrint(a, "{s}/only/here/{s}\x00", .{ list, l.file });
++        try tmp.dir.writeFile(t.io, .{ .sub_path = "etc/ld.so.cache", .data = list });
++    }
++    try t.expect(try absent(a, t.io, root, bytes, null) == null);
++}
++
+ test "project.loaded a program that needs a missing library is refused by its name" {
+     const t = std.testing;
+     var arena = std.heap.ArenaAllocator.init(t.allocator);
+diff --git a/compiler/src/project/test_image.zig b/compiler/src/project/test_image.zig
+index 6febc10..c8abd31 100644
+--- a/compiler/src/project/test_image.zig
++++ b/compiler/src/project/test_image.zig
+@@ -141,11 +141,15 @@ pub const Output = struct {
+     }
+ 
+     fn sum(o: Output, bytes: S, details: S) Key {
+-        var h = Hash.init(.{});
++        // It reads the whole program each time, so it is the hash that is fast without instructions for SHA.
++        var h = std.crypto.hash.Blake3.init(.{});
+         h.update(&o.key);
+-        add(&h, details);
++        h.update(std.mem.asBytes(&@as(u64, details.len)));
++        h.update(details);
+         h.update(bytes);
+-        return h.finalResult();
++        var all: Key = undefined;
++        h.final(&all);
++        return all;
+     }
+ 
+     fn writeMap(o: Output, a: A, io: Io, image: *const executable.Image, bytes: S) !void {
