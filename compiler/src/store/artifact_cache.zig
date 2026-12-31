@@ -5,6 +5,8 @@ const extents = @import("extents.zig");
 const journal = @import("journal.zig");
 const ValId = @import("../cas.zig").ContentId;
 const macho = std.macho;
+const elf = std.elf;
+const mem = std.mem;
 
 pub const Key = struct {
     crate_name: Bytes,
@@ -17,7 +19,7 @@ pub const Key = struct {
         h.update("blaze.dep-shard.v1");
         for ([_]Bytes{ self.crate_name, self.ver }) |field| {
             var len: [8]u8 = undefined;
-            std.mem.writeInt(u64, &len, field.len, .little);
+            mem.writeInt(u64, &len, field.len, .little);
             h.update(&len);
             h.update(field);
         }
@@ -42,7 +44,7 @@ pub const Hit = struct {
 
 /// Borrow the directory so callers can share a store across sessions.
 pub const ArtifactCache = struct {
-    a: std.mem.Allocator,
+    a: mem.Allocator,
     io: Io,
     dir: Io.Dir,
 
@@ -131,7 +133,79 @@ fn readCompilerId(io: Io) !ValId {
     defer file.close(io);
     const mapping = try os_fast.mapReadOnly(file, io, try file.length(io));
     defer os_fast.releaseMapping(mapping);
-    return extents.hash(mapping);
+    return loadedId(mapping) orelse extents.hash(mapping);
+}
+
+/// Of what the system maps to run an ELF program: its headers and its loaded segments. Symbols and debug information
+/// can be most of the file, and no answer depends on them. Null where that cannot be told, so all of it counts.
+fn loadedId(bytes: Bytes) ?ValId {
+    var r = Io.Reader.fixed(bytes);
+    const header = elf.Header.read(&r) catch return null;
+    if (!header.is_64) return null;
+    if (header.phentsize != @sizeOf(elf.Elf64.Phdr)) return null;
+    const head = within(bytes, 0, @sizeOf(elf.Elf64.Ehdr)) orelse return null;
+    // The table holds the place and size of each segment, so no byte can pass from one to the next unseen.
+    const table = within(bytes, header.phoff, @as(u64, header.phnum) * @sizeOf(elf.Elf64.Phdr)) orelse return null;
+    var h = std.crypto.hash.Blake3.init(.{});
+    h.update("blaze.compiler-image.v1");
+    h.update(head);
+    h.update(table);
+    var loads: u32 = 0;
+    var it = header.iterateProgramHeadersBuffer(bytes);
+    while (it.next() catch return null) |p| {
+        if (p.type != .LOAD) continue;
+        h.update(within(bytes, p.offset, p.filesz) orelse return null);
+        loads += 1;
+    }
+    if (loads == 0) return null;
+    var id: ValId = undefined;
+    h.final(&id);
+    return id;
+}
+
+fn within(bytes: Bytes, at: u64, len: u64) ?Bytes {
+    if (at > bytes.len or len > bytes.len - at) return null;
+    return bytes[@intCast(at)..][0..@intCast(len)];
+}
+
+test "compiler identity covers each loaded byte and not debug information" {
+    const t = std.testing;
+    const put = mem.writeInt;
+    // A header, two segments of 16 bytes, then 16 bytes that nothing loads.
+    var image: [224]u8 = @splat(0);
+    image[0..7].* = "\x7fELF\x02\x01\x01".*;
+    put(u16, image[16..18], 2, .little);
+    put(u16, image[18..20], 62, .little);
+    put(u32, image[20..24], 1, .little);
+    put(u64, image[32..40], 64, .little);
+    put(u16, image[52..54], 64, .little);
+    put(u16, image[54..56], 56, .little);
+    put(u16, image[56..58], 2, .little);
+    for (0..2) |i| {
+        const row = image[64 + 56 * i ..][0..56];
+        put(u32, row[0..4], 1, .little);
+        put(u64, row[8..16], 176 + 16 * i, .little);
+        put(u64, row[32..40], 16, .little);
+        put(u64, row[40..48], 16, .little);
+    }
+    const id = loadedId(&image) orelse return error.TestUnexpectedResult;
+    for (176..208) |i| {
+        image[i] ^= 1;
+        try t.expect(!mem.eql(u8, &id, &loadedId(&image).?));
+        image[i] ^= 1;
+    }
+    // Another entry or another size of a segment in memory is another program.
+    for ([_]usize{ 24, 64 + 40 }) |i| {
+        image[i] ^= 1;
+        try t.expect(!mem.eql(u8, &id, &loadedId(&image).?));
+        image[i] ^= 1;
+    }
+    image[208] ^= 1;
+    try t.expectEqual(id, loadedId(&image).?);
+    // Whoever cannot tell what is loaded hashes the whole file.
+    try t.expectEqual(null, loadedId(image[0..200]));
+    try t.expectEqual(null, loadedId(image[0..100]));
+    try t.expectEqual(null, loadedId("not a program"));
 }
 
 pub const cloneOrCopyFile = os_fast.cloneOrCopyFile;
@@ -140,7 +214,7 @@ test "store allocation failures leave a missing or complete artifact" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, putAndRead, .{});
 }
 
-fn putAndRead(a: std.mem.Allocator) !void {
+fn putAndRead(a: mem.Allocator) !void {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
