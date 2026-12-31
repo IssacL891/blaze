@@ -101,6 +101,24 @@ pub fn Writer(comptime Above: type, comptime Errors: type, comptime layer: compt
                 };
             }
         };
+        /// Every pointer of an image is looked up, so the two words of an origin are mixed in one multiplication.
+        const Origins = struct {
+            comptime {
+                std.debug.assert(@sizeOf(Origin) == 16);
+            }
+
+            pub fn hash(_: @This(), o: Origin) u64 {
+                const place_word = @as(u64, o.address) ^ 0x9e37_79b9_7f4a_7c15;
+                const kind_word = (@as(u64, o.type) << 32 | o.len) ^ 0xd6e8_feb8_6659_fd93;
+                const product = @as(u128, place_word) * kind_word;
+                return @as(u64, @truncate(product)) ^ @as(u64, @truncate(product >> 64));
+            }
+
+            pub fn eql(_: @This(), x: Origin, y: Origin) bool {
+                return x.address == y.address and x.len == y.len and x.type == y.type;
+            }
+        };
+        const Seen = std.HashMapUnmanaged(Origin, usize, Origins, std.hash_map.default_max_load_percentage);
         const Task = struct { fix: *const fn (*W, usize) Error!void, at: usize, count: usize, stride: usize };
 
         /// Whether an image can lie on this one, so that nothing may be added in place.
@@ -112,11 +130,23 @@ pub fn Writer(comptime Above: type, comptime Errors: type, comptime layer: compt
         /// The mapped images of layers below whose values this one can point to.
         below: []const []const u8 = &.{},
         file: Growing,
-        seen: AutoHashMapUnmanaged(Origin, usize) = .empty,
+        seen: Seen = .empty,
         tasks: ArrayList(Task) = .empty,
         allocators: ArrayList(u64) = .empty,
         errors: ArrayList(u64) = .empty,
         strange: ?anyerror = null,
+
+        const row_bytes = 256;
+        const reserved_rows_max = 1 << 19;
+
+        /// Room in the table for an image of `expected` bytes, so that it is not filled again at each doubling.
+        fn expect(w: *W, expected: usize) void {
+            const rows: u32 = @intCast(@min(expected / row_bytes, reserved_rows_max));
+            w.seen.ensureTotalCapacity(w.a, rows) catch |err| switch (err) {
+                // Only time is lost: the table is as it was and grows with what is added.
+                error.OutOfMemory => {},
+            };
+        }
 
         pub fn deinit(w: *W) void {
             w.file.deinit();
@@ -639,6 +669,7 @@ pub fn Image(comptime T: type, comptime Errors: type, comptime layer: comptime_i
                 .file = try .init(io, dir, name, expected),
             };
             defer w.deinit();
+            w.expect(expected);
             const own = w.image(key, T, root) catch |err| {
                 strange.* = w.strange;
                 return err;
