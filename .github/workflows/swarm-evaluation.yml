@@ -1,0 +1,183 @@
+name: Swarm candidate evaluation
+on:
+  push:
+    branches:
+      - experiment/swarm-20261230-expanded-pair2-a
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - uses: ./.github/actions/zig
+        with:
+          bootstrap: 'off'
+      - uses: ./.github/actions/library
+        with:
+          cache: 'false'
+      - name: Prepare unchanged baseline and exact candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          uname -a
+          lscpu
+          free -h
+          df -h .
+          pin=c95cc78d9c1644e05556a358e316ff1cbc840dc9
+          git worktree add --detach "$RUNNER_TEMP/swarm-base" "$pin"
+          git worktree add --detach "$RUNNER_TEMP/swarm-candidate" "$pin"
+          git -C "$RUNNER_TEMP/swarm-candidate" apply --check "$PWD/.github/experiments/peer-candidate.patch"
+          git -C "$RUNNER_TEMP/swarm-candidate" apply "$PWD/.github/experiments/peer-candidate.patch"
+          git -C "$RUNNER_TEMP/swarm-candidate" diff --stat
+          python3 - <<'PY'
+          import os,pathlib
+          for kind in ('base','candidate'):
+              f=pathlib.Path(os.environ['RUNNER_TEMP'])/('swarm-'+kind)/'compiler/test_runner.zig'
+              s=f.read_text()
+              old='    const args = try init.minimal.args.toSlice(init.arena.allocator());\n'
+              new=old+'''    if (args.len == 2 and mem.eql(u8, args[1], "--inventory")) {
+                  for (builtin.test_functions) |t| debug.print("INVENTORY {s}\\n", .{t.name});
+                  return 0;
+              }
+          '''
+              assert s.count(old)==1
+              f.write_text(s.replace(old,new,1))
+          PY
+      - name: Full test gates and exact inventory parity
+        shell: bash
+        run: |
+          set -euo pipefail
+          export BLAZE_TEST_JOBS=2 BLAZE_JOBS=2 BLAZE_TEST_TIMES=1 BLAZE_SEED=1 BLAZE_EDIT_FUEL=160 GITHUB_RUN_ID=0
+          for kind in base candidate; do
+            echo "FULL_GATE $kind"
+            cd "$RUNNER_TEMP/swarm-$kind/compiler"
+            /usr/bin/time -v zig build test -Dstrip=true -j2 --summary all 2>&1 | tee "$RUNNER_TEMP/full-$kind.log"
+            binary=$(find .zig-cache/o -type f -name all_tests -print -quit)
+            test -x "$binary"
+            "$binary" --inventory 2>&1 | LC_ALL=C sort > "$RUNNER_TEMP/inventory-$kind"
+            grep '^INVENTORY ' "$RUNNER_TEMP/inventory-$kind" | wc -l
+            grep '^SKIP ' "$RUNNER_TEMP/full-$kind.log" | LC_ALL=C sort > "$RUNNER_TEMP/skips-$kind"
+          done
+          comm -23 "$RUNNER_TEMP/inventory-base" "$RUNNER_TEMP/inventory-candidate" > "$RUNNER_TEMP/missing"
+          cat "$RUNNER_TEMP/missing"
+          test ! -s "$RUNNER_TEMP/missing"
+          diff -u "$RUNNER_TEMP/skips-base" "$RUNNER_TEMP/skips-candidate"
+          echo INVENTORY_PARITY_PASSED
+      - name: Build independent optimized compilers and Cargo
+        shell: bash
+        run: |
+          set -euo pipefail
+          for kind in base candidate; do
+            cd "$RUNNER_TEMP/swarm-$kind/compiler"
+            git restore -- test_runner.zig
+            zig build user -j2 --summary all
+          done
+          rustup toolchain install nightly-2026-10-27 --profile minimal
+          rustc +nightly-2026-10-27 --version
+          cargo +nightly-2026-10-27 --version
+      - name: Interleaved same-host build test and runtime comparison
+        shell: bash
+        run: |
+          set -euo pipefail
+          export BLAZE_BASE="$RUNNER_TEMP/swarm-base/compiler/zig-out/bin/blaze-user"
+          export BLAZE_CANDIDATE="$RUNNER_TEMP/swarm-candidate/compiler/zig-out/bin/blaze-user"
+          export BLAZE_JOBS=2 BLAZE_TEST_JOBS=2 CARGO_BUILD_JOBS=2
+          export BENCH_ROOT="$RUNNER_TEMP/swarm-comparison"
+          python3 - <<'PY'
+          import os, pathlib, subprocess, shutil, time, json, statistics, resource
+          root=pathlib.Path(os.environ['BENCH_ROOT'])
+          root.mkdir()
+          blazes={'base':os.environ['BLAZE_BASE'],'candidate':os.environ['BLAZE_CANDIDATE']}
+          library=pathlib.Path(os.environ['BLAZE_STD'])
+          original_home=pathlib.Path.home()
+          env0=os.environ.copy()
+          env0['RUSTUP_HOME']=str(original_home/'.rustup')
+          env0['CARGO_HOME']=str(original_home/'.cargo')
+          manifest='''[package]
+          name = "fixture"
+          version = "0.1.0"
+          edition = "2021"
+          [profile.release]
+          overflow-checks = true
+          '''
+          source='''fn kernel(n: usize, seed: u64) -> u64 {
+              let mut v = Vec::with_capacity(n);
+              let mut x = seed;
+              for _ in 0..n {
+                  x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                  v.push(x);
+              }
+              v.sort_unstable();
+              let mut result = 0u64;
+              for value in v {
+                  result = result.rotate_left(7) ^ value;
+              }
+              result.wrapping_add(17)
+          }
+          fn main() {
+              let count = std::env::args().nth(1).unwrap().parse::<usize>().unwrap();
+              println!("{}", kernel(count, 7));
+          }
+          #[test]
+          fn small() {
+              assert_eq!(kernel(0, 7), 17);
+              assert_eq!(kernel(1, 7), 7655465419508447821);
+          }
+          '''
+          # Independent reference for single-element wrapping recurrence.
+          expected=(7*6364136223846793005+1442695040888963407+17) % (1<<64)
+          source=source.replace('7655465419508447821',str(expected))
+          def timed(label, args, cwd, env):
+              timing=cwd/'timing.tsv'
+              command=['/usr/bin/time','-o',str(timing),'-f','%e\t%U\t%S\t%M',*args]
+              t=time.perf_counter()
+              p=subprocess.run(command,cwd=cwd,env=env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,timeout=600)
+              wall=time.perf_counter()-t
+              e,u,s,m=timing.read_text().strip().split('\t')
+              print(json.dumps({'label':label,'wall_s':wall,'cpu_s':float(u)+float(s),'peak_child_rss_kib':int(m),'exit':p.returncode}),flush=True)
+              if p.returncode: print(p.stdout); raise SystemExit(p.returncode)
+              return p.stdout.strip()
+          for run in range(3):
+              outputs={}
+              originals={}
+              for kind in (['cargo','base','candidate'][run:]+['cargo','base','candidate'][:run]):
+                  path=root/f'{run}-{kind}'
+                  (path/'src').mkdir(parents=True)
+                  (path/'Cargo.toml').write_text(manifest)
+                  f=path/'src/main.rs'; f.write_text(source)
+                  env=env0.copy()
+                  if kind=='cargo':
+                      exe=path/'target/release/fixture'
+                      build=['cargo','+nightly-2026-10-27','build','--release','--offline']
+                      tests=['cargo','+nightly-2026-10-27','test','--release','--offline']
+                  else:
+                      blaze=blazes[kind]
+                      home=path/'isolated-home'
+                      lib=home/'.blaze/library'/library.parent.name/'library'
+                      lib.parent.mkdir(parents=True)
+                      shutil.copytree(library,lib)
+                      env.update(HOME=str(home),BLAZE_STD=str(lib))
+                      exe=path/'app'
+                      build=[blaze,'build','--opt','speed','-o',str(exe)]
+                      tests=[blaze,'test','--opt','speed']
+                  timed(f'{run}/{kind}/cold',build,path,env)
+                  timed(f'{run}/{kind}/unchanged',build,path,env)
+                  originals[kind]=timed(f'{run}/{kind}/runtime',[str(exe),'2000000'],path,env)
+                  timed(f'{run}/{kind}/tests',tests,path,env)
+                  timed(f'{run}/{kind}/tests-warm',tests,path,env)
+                  f.write_text(source.replace('result.wrapping_add(17)','result.wrapping_add(18)').replace('kernel(0, 7), 17','kernel(0, 7), 18').replace(str(expected),str(expected+1)))
+                  timed(f'{run}/{kind}/incremental',build,path,env)
+                  outputs[kind]=timed(f'{run}/{kind}/runtime-edited',[str(exe),'2000000'],path,env)
+                  print(json.dumps({'label':f'{run}/{kind}/binary','bytes':exe.stat().st_size}),flush=True)
+                  store=(path/'target') if kind=='cargo' else (home/'.blaze/store')
+                  print(json.dumps({'label':f'{run}/{kind}/store','bytes':sum(f.stat().st_size for f in store.rglob('*') if f.is_file())}),flush=True)
+                  assert (int(outputs[kind])-int(originals[kind])) % (1<<64)==1
+              assert len(set(originals.values()))==1 and len(set(outputs.values()))==1
+          print('SWARM_CANDIDATE_COMPARED',flush=True)
+          PY
