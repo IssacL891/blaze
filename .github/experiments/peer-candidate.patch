@@ -1,0 +1,748 @@
+diff --git a/compiler/build.zig b/compiler/build.zig
+index ad451fe..63f1662 100644
+--- a/compiler/build.zig
++++ b/compiler/build.zig
+@@ -102,6 +102,10 @@ fn buildBlaze(b: *Build) void {
+                 .link_libc = true,
+             }),
+         });
++    // It names the compiler in the keys of what it stores. Without one, each command hashes the whole program.
++    if (target.result.os.tag == .linux) {
++        for ([_]*Build.Step.Compile{ exe, user }) |program| program.build_id = .sha1;
++    }
+     // Compile steps without output consumers use -fno-emit-bin.
+     const check_all = b.step("check", "Typecheck the compiler and test its tools");
+     const check = b.step(
+diff --git a/compiler/src/codegen/x86_64.zig b/compiler/src/codegen/x86_64.zig
+index 43af1db..2b1abe1 100644
+--- a/compiler/src/codegen/x86_64.zig
++++ b/compiler/src/codegen/x86_64.zig
+@@ -607,6 +607,8 @@ const Selected = struct {
+     sext_load: []u32 = &.{},
+     /// Folded producer instruction index for 32-bit narrow ALU/mul/shift lowering (`ssa.NONE` when absent).
+     narrow32: []u32 = &.{},
++    /// Folded `cmp_ult` whose carry an `add` adds with `adc` (`ssa.NONE` when absent).
++    carry: []u32 = &.{},
+ 
+     fn dispAt(self: *const Selected, i: usize) ?i32 {
+         return if (i < self.disp.len) self.disp[i] else null;
+@@ -662,6 +664,22 @@ const Selected = struct {
+         self.narrow32[i] = src_id;
+     }
+ 
++    /// The folded `cmp_ult` whose carry the `add` at `i` adds.
++    fn carryAt(self: *const Selected, i: usize) ?u32 {
++        if (i >= self.carry.len) return null;
++        const v = self.carry[i];
++        return if (v == ssa.NONE) null else v;
++    }
++
++    fn setCarry(self: *Selected, a: Allocator, i: usize, cmp_id: u32) !void {
++        assert(cmp_id < i);
++        if (self.carry.len == 0) {
++            self.carry = try a.alloc(u32, self.m.rows.len);
++            @memset(self.carry, ssa.NONE);
++        }
++        self.carry[i] = cmp_id;
++    }
++
+     fn memDisp(self: *const Selected, i: usize, off: u32) i32 {
+         return self.dispAt(i) orelse @intCast(off);
+     }
+@@ -1121,6 +1139,29 @@ fn selectScalar(c: *const Lower) !Selected {
+                 }
+                 continue;
+             }
++            // `x + (a < b)`: the compare leaves the answer in the carry, and `adc` adds it. A constant on the left
++            // would swap the operands, and then the carry says something else.
++            if (inst_ops[i] == .cmp_ult and
++                inst_ops[lhs[i]] != .const_u64 and
++                inst_ops[u] == .add and
++                tys[u].byteWidth() == 8 and
++                m.op(u) == .add and
++                m.get(u).shift.amount == 0 and
++                sel.dispAt(u) == null and
++                sel.narrow32At(u) == null)
++            {
++                const other = if (lhs[u] == i) rhs[u] else lhs[u];
++                if (other != i and
++                    inst_ops[other] != .const_u64 and
++                    m.op(other) != .folded and
++                    survive(c, m, .{ lhs[i], rhs[i] }, i, u))
++                {
++                    m.set(i, .{ .op = .folded });
++                    m.set(u, .{ .op = .expand });
++                    try sel.setCarry(c.tmp, u, i);
++                }
++                continue;
++            }
+             if (inst_ops[i] == .bit_and and
+                 tys[i] != .u16 and
+                 m.op(i) == .and_ and
+@@ -4269,6 +4310,16 @@ const Lower = struct {
+                 ssa_inst.ty,
+                 machine.narrow32At(inst_index) != null,
+             );
++        } else if (machine.carryAt(inst_index)) |cmp_idx| {
++            assert(!lowering.strict);
++            const cc = try emitCompare(lowering, machine, cmp_idx, lowering.f.insts.get(cmp_idx));
++            assert(cc == .b);
++            const other = if (ssa_inst.lhs == cmp_idx) ssa_inst.rhs else ssa_inst.lhs;
++            assert(other != cmp_idx);
++            const dst = lowering.loc[inst_index];
++            result = if (isGpReg(dst)) reg(dst) else .rax;
++            try lowering.readNoFlags(other, result);
++            try enc.adcZero64(machine_code, a, result);
+         } else if (machine.narrow32At(inst_index)) |src_id| {
+             const src_inst = lowering.f.insts.get(src_id);
+             result = switch (ssa_inst.op) {
+@@ -5374,6 +5425,31 @@ test "x86 branchless cmov select and fused cmp+select cover aliasing and all com
+         cmp_ids[idx] = try m.addFunction(a, try b.finish());
+     }
+ 
++    // `x + (a < b)` adds the carry. The last form has its constant on the left and keeps `setcc`.
++    const Carry = enum { right, left_alias, constant, apart, swapped };
++    const carries = std.enums.values(Carry);
++    var carry_ids: [carries.len]u32 = undefined;
++    for (carries, 0..) |form, idx| {
++        var b = try ssa.SsaBuilder.init(a, "carry", &.{ .u64, .u64, .u64 }, .u64);
++        defer b.deinit();
++        b.switchToBlock(try b.createBlock());
++        const x = try b.param(0);
++        const l = try b.param(1);
++        const r = try b.param(2);
++        const seven = try b.constU64(7);
++        const less = switch (form) {
++            .right, .left_alias, .apart => try b.cmp(.cmp_ult, l, r),
++            .constant => try b.cmp(.cmp_ult, l, seven),
++            .swapped => try b.cmp(.cmp_ult, seven, r),
++        };
++        try b.ret(switch (form) {
++            .right, .constant, .swapped => try b.add(x, less),
++            .left_alias => try b.add(less, l),
++            .apart => try b.add(try b.bin(.bit_xor, x, r), less),
++        });
++        carry_ids[idx] = try m.addFunction(a, try b.finish());
++    }
++
+     // 2. Aliasing matrix: dst == true_val, dst == false_val, true_val == false_val, cond == dst,
+     //    distinct dst, remat 0 in true_val & false_val, and non-adjacent cmp+select.
+     const alias_id = blk: {
+@@ -5405,6 +5481,15 @@ test "x86 branchless cmov select and fused cmp+select cover aliasing and all com
+     inline for ([_]CodegenMode{ .native, .native_windows }) |mode| {
+         var code = try compileModule(a, &m, mode);
+         defer code.deinit(a);
++        for (carries, carry_ids) |form, id| {
++            const bytes = code.functionBytes(id);
++            var adcs: u32 = 0;
++            for (0..bytes.len -| 3) |at| {
++                if (bytes[at] & 0xfe == 0x48 and bytes[at + 1] == 0x83 and
++                    bytes[at + 2] & 0xf8 == 0xd0 and bytes[at + 3] == 0) adcs += 1;
++            }
++            try t.expectEqual(@as(u32, if (form == .swapped) 0 else 1), adcs);
++        }
+         // Fused cmp+select must be branchless: cmov present, zero conditional jumps, zero test instructions.
+         for (cmp_ids) |id| {
+             const bytes = code.functionBytes(id);
+@@ -5454,6 +5539,22 @@ test "x86 branchless cmov select and fused cmp+select cover aliasing and all com
+                     try t.expectEqual(if (take) @as(u64, 0x1111) else 0x2222, run(p[0], p[1], 0x1111, 0x2222));
+                 }
+             }
++            for (carries, carry_ids) |form, id| {
++                const run = try arena.getFn(*const fn (u64, u64, u64) callconv(abi) u64, id);
++                for ([_]u64{ 0, 9, math.maxInt(u64) }) |x| {
++                    for (pairs) |p| {
++                        const less = @intFromBool(p[0] < p[1]);
++                        const want = switch (form) {
++                            .right => x +% less,
++                            .left_alias => p[0] +% less,
++                            .constant => x +% @intFromBool(p[0] < 7),
++                            .apart => (x ^ p[1]) +% less,
++                            .swapped => x +% @intFromBool(7 < p[1]),
++                        };
++                        try t.expectEqual(want, run(x, p[0], p[1]));
++                    }
++                }
++            }
+             const runAlias = try arena.getFn(*const fn (u64, u64, u64) callconv(abi) u64, alias_id);
+             for ([_]u64{ 0, 1, 9 }) |vc| {
+                 for (pairs) |p| {
+diff --git a/compiler/src/codegen/x86_64/enc.zig b/compiler/src/codegen/x86_64/enc.zig
+index 94e2f6d..0664d45 100644
+--- a/compiler/src/codegen/x86_64/enc.zig
++++ b/compiler/src/codegen/x86_64/enc.zig
+@@ -90,6 +90,12 @@ fn alu32(b: Buf, a: Allocator, ext: u8, dst: Reg, v: i32) !void {
+     }
+ }
+ 
++/// `adc dst, 0`: adds the carry of the compare before it.
++pub fn adcZero64(b: Buf, a: Allocator, dst: Reg) !void {
++    assert(dst != .rsp);
++    try alu(b, a, 2, dst, 0);
++}
++
+ fn shift(b: Buf, a: Allocator, ext: u8, dst: Reg, count: u8) !void {
+     assert(count >= 1 and count <= 63);
+     try rr(b, a, true, 0xc1, ext, dst);
+diff --git a/compiler/src/codegen/x86_64/regalloc_decode.zig b/compiler/src/codegen/x86_64/regalloc_decode.zig
+index ddac5c6..4f3b7a5 100644
+--- a/compiler/src/codegen/x86_64/regalloc_decode.zig
++++ b/compiler/src/codegen/x86_64/regalloc_decode.zig
+@@ -750,6 +750,11 @@ fn instruction(r: *Reader) ?Step {
+                 else
+                     .{ .kind = .op, .rd = rm, .a = rm, .flags_out = true },
+                 1, 4, 6 => .{ .kind = .op, .rd = rm, .a = rm, .flags_out = true },
++                // Only `adc r64, 0` is emitted: the register and the carry are its inputs.
++                2 => if (r.wide and v == 0)
++                    .{ .kind = .op, .rd = rm, .a = rm, .flags_in = true, .flags_out = true }
++                else
++                    null,
+                 7 => .{ .kind = .op, .a = rm, .flags_out = true },
+                 else => null,
+             };
+diff --git a/compiler/src/ir/opt/loop_lanes.zig b/compiler/src/ir/opt/loop_lanes.zig
+index 8915e35..e2133d0 100644
+--- a/compiler/src/ir/opt/loop_lanes.zig
++++ b/compiler/src/ir/opt/loop_lanes.zig
+@@ -364,6 +364,10 @@ const Growth = struct {
+     asked: u32 = 0,
+     /// So many vectors of two words hold what the groups have added. Zero where each group adds to the sum itself.
+     vectors: u32 = 0,
++    /// Instead of a sum: what each turn brings to a word that keeps its bits, in any order of the turns.
++    bitwise: ?Bitwise = null,
++
++    const Bitwise = struct { op: ssa.Op, term: Id };
+ 
+     fn bound(g: Growth, turns: u32) u128 {
+         // Saturate both operations. A bound above a word makes largest decline the proof.
+@@ -464,12 +468,34 @@ pub const Draft = struct {
+         const inner = d.latch() orelse return keep(.shape);
+         var growths: ArrayList(Growth) = .empty;
+         for (form.carried) |c| {
+-            if (c.kind != .add or c.running or c.sometimes or d.f.insts.items(.ty)[c.phi] != .u64) {
+-                return keep(.carried);
+-            }
++            if (c.running or c.sometimes or d.f.insts.items(.ty)[c.phi] != .u64) return keep(.carried);
+             const next = for (f.phiArgsOf(c.phi)) |arg| {
+                 if (arg.block == inner) break arg.value;
+             } else return keep(.carried);
++            switch (c.kind) {
++                .add => {},
++                .bit_and, .bit_or, .bit_xor => {
++                    const x = f.insts.get(next);
++                    switch (x.op) {
++                        .bit_and, .bit_or, .bit_xor => {},
++                        else => return keep(.carried),
++                    }
++                    // One operand is the word so far, and the other is what this turn brings.
++                    if ((x.lhs == c.phi) == (x.rhs == c.phi)) return keep(.carried);
++                    const term = if (x.lhs == c.phi) x.rhs else x.lhs;
++                    if (!d.word_(term)) return keep(.carried);
++                    // No bound holds for it, so an exit that asks about its size keeps the loop as it is.
++                    try growths.append(d.a, .{
++                        .phi = c.phi,
++                        .fixed = .constant(0),
++                        .terms = &.{},
++                        .most = math.maxInt(u128),
++                        .bitwise = .{ .op = x.op, .term = term },
++                    });
++                    continue;
++                },
++                else => return keep(.carried),
++            }
+             try growths.append(d.a, try d.growth(c.phi, next));
+         }
+         d.growths = growths.items;
+@@ -1640,7 +1666,38 @@ const Group = struct {
+     }
+ 
+     /// The sum behind the group, or its vectors.
++    /// `before` with the terms of all turns of the group. Each lane holds a whole term, and what is above it is zero.
++    fn bitwise(g: *Group, b: Growth.Bitwise, before: Id) Error![]const Id {
++        const d = g.d;
++        const op: V = switch (b.op) {
++            .bit_and => .vand128,
++            .bit_or => .vor128,
++            .bit_xor => .vxor128,
++            else => unreachable,
++        };
++        const width = d.bits(b.term);
++        assert(width >= 8);
++        assert(width <= 64);
++        const regs = try g.low(b.term, width);
++        assert(regs.len > 0);
++        var all_ = regs[0];
++        for (regs[1..]) |r| all_ = try d.v128(op, all_, r);
++        var word = try d.binary(b.op, try d.v128(.vword0, all_, all_), try d.v128(.vword1, all_, all_));
++        // Fold the upper half of the word onto the lower one until one lane is left.
++        var half: u32 = 32;
++        while (half >= width) : (half /= 2) {
++            word = try d.binary(b.op, word, try d.binary(.lsr, word, try d.word(half)));
++        }
++        if (width < 64) word = try d.binary(.bit_and, word, try d.word(@as(u64, full) >> @intCast(64 - width)));
++        return d.a.dupe(Id, &.{try d.binary(b.op, before, word)});
++    }
++
+     fn add(g: *Group, grown: Growth, before: []const Id) Error![]const Id {
++        if (grown.bitwise) |b| {
++            assert(before.len == 1);
++            assert(grown.vectors == 0);
++            return g.bitwise(b, before[0]);
++        }
+         const d = g.d;
+         if (grown.vectors != 0) {
+             assert(before.len == grown.vectors);
+diff --git a/compiler/src/project/library.zig b/compiler/src/project/library.zig
+index fae97c5..9e35dc9 100644
+--- a/compiler/src/project/library.zig
++++ b/compiler/src/project/library.zig
+@@ -27,6 +27,8 @@ pub const Library = struct {
+     image: ?library_image.Image = null,
+     /// Where `keep` writes.
+     place: ?library_names.Place = null,
++    /// The image of the names on its way to the disk. `keep` and `close` wait for it.
++    settling: ?library_names.Settling = null,
+     /// Why there is an image, and it was not used.
+     refused: ?anyerror = null,
+     /// Why the image of the names was not written.
+@@ -191,8 +193,12 @@ pub const Library = struct {
+             if (refused == null or refused.? != error.ImageAddressTaken) {
+                 if (l.saved(a, backing, place, &made)) |x| {
+                     const spent = l;
++                    const settling = l.settling;
++                    l.settling = null;
+                     l.close();
++                    errdefer if (settling) |s| s.join();
+                     var next = try answers(a, backing, place, x, lanes);
++                    next.settling = settling;
+                     next.refused = refused orelse next.refused;
+                     next.graph_ns = spent.graph_ns;
+                     next.graph_instructions = spent.graph_instructions;
+@@ -219,14 +225,14 @@ pub const Library = struct {
+             .uses = made.uses,
+             .crates = made.front.crates.items,
+         };
+-        return place.swap(
++        return place.swapSettling(
+             library_names.Image,
+             &l.strange,
+-            &.{},
+             a,
+             backing,
+             &root,
+             if (@import("builtin").is_test) 0 else 192 << 20,
++            &l.settling,
+         );
+     }
+ 
+@@ -275,8 +281,15 @@ pub const Library = struct {
+         return l.number.?;
+     }
+ 
++    fn settle(l: *Library) void {
++        if (l.settling) |s| s.join();
++        l.settling = null;
++    }
++
+     /// Writes what this build found out for the next one. Returns the size of a new image.
+     pub fn keep(l: *Library, backing: A) !?usize {
++        // Last, so that both images go to the disk together.
++        defer l.settle();
+         if (l.unsaved) |err| return err;
+         const place = l.place orelse return null;
+         const more = if (l.dependencies) |*d| d.grown() else false;
+@@ -313,6 +326,7 @@ pub const Library = struct {
+ 
+     /// One library is open at a time. A process that ends anyway saves itself the time that this takes.
+     pub fn close(l: *Library) void {
++        l.settle();
+         const dismiss = body.stored.dismiss;
+         l.leave();
+         if (l.db) |db| dismiss(db);
+diff --git a/compiler/src/project/library_names.zig b/compiler/src/project/library_names.zig
+index e284ebb..6ff053c 100644
+--- a/compiler/src/project/library_names.zig
++++ b/compiler/src/project/library_names.zig
+@@ -157,10 +157,15 @@ pub const Place = struct {
+ 
+     /// The image of type `T` that lies here.
+     pub fn map(p: Place, comptime T: type, a: A) !?T {
++        return p.mapKnown(T, a, null);
++    }
++
++    /// `known`: see `openKnown` of the image.
++    fn mapKnown(p: Place, comptime T: type, a: A, known: ?u64) !?T {
+         const dir = try p.open();
+         defer dir.close(p.io);
+         var buf: Name = .{};
+-        const image = try T.open(p.io, dir, p.name(&buf), p.key, a) orelse return null;
++        const image = try T.openKnown(p.io, dir, p.name(&buf), p.key, a, known) orelse return null;
+         errdefer image.close();
+         try image_room.use(p.io, dir, p.name(&buf), p.owner);
+         return image;
+@@ -207,6 +212,57 @@ pub const Place = struct {
+         _ = try p.save(T, {}, strange, below, backing, root, expected);
+         return try p.map(T, a) orelse error.FileNotFound;
+     }
++
++    /// As `swap`, but the disk gets the image while the caller goes on, who joins `settling`.
++    pub fn swapSettling(
++        p: Place,
++        comptime T: type,
++        strange: *?anyerror,
++        a: A,
++        backing: A,
++        root: *const Root_(T),
++        expected: usize,
++        settling: *?Settling,
++    ) !T {
++        if (builtin.os.tag == .windows) return error.GapImageMapping;
++        const dir = try p.open();
++        defer dir.close(p.io);
++        var buf: Name = .{};
++        const made = try T.put({}, strange, &.{}, backing, p.io, dir, p.name(&buf), p.key, root, expected, false);
++        try image_room.trim(backing, p.io, dir, p.name(&buf), p.owner);
++        const image = try p.mapKnown(T, a, made.sum) orelse return error.FileNotFound;
++        errdefer image.close();
++        settling.* = try Settling.start(p, made.sum);
++        return image;
++    }
++};
++
++/// Brings an image to the disk and seals it, beside the build that uses it already. A process that ends first leaves it
++/// without a seal, and then the next one adds it up.
++pub const Settling = struct {
++    thread: std.Thread,
++
++    /// Null when it is done, because there was no thread for it.
++    fn start(p: Place, right: u64) !?Settling {
++        const dir = try p.open();
++        const thread = std.Thread.spawn(.{}, run, .{ p, dir, right }) catch {
++            run(p, dir, right);
++            return null;
++        };
++        return .{ .thread = thread };
++    }
++
++    /// Owns `dir`, and reads no memory of the build, which can end first after an error.
++    fn run(p: Place, dir: Io.Dir, right: u64) void {
++        defer dir.close(p.io);
++        var buf: Place.Name = .{};
++        heap_image.settle(p.io, dir, p.name(&buf), right, true) catch |err|
++            std.log.debug("an image has no seal, so the next build adds it up: {t}", .{err});
++    }
++
++    pub fn join(s: Settling) void {
++        s.thread.join();
++    }
+ };
+ 
+ /// A library that lies below a directory with the digest of its files as its name was unpacked there, and nothing edits
+diff --git a/compiler/src/store/artifact_cache.zig b/compiler/src/store/artifact_cache.zig
+index 5cb2ca9..005002e 100644
+--- a/compiler/src/store/artifact_cache.zig
++++ b/compiler/src/store/artifact_cache.zig
+@@ -5,6 +5,7 @@ const extents = @import("extents.zig");
+ const journal = @import("journal.zig");
+ const ValId = @import("../cas.zig").ContentId;
+ const macho = std.macho;
++const mem = std.mem;
+ 
+ pub const Key = struct {
+     crate_name: Bytes,
+@@ -17,7 +18,7 @@ pub const Key = struct {
+         h.update("blaze.dep-shard.v1");
+         for ([_]Bytes{ self.crate_name, self.ver }) |field| {
+             var len: [8]u8 = undefined;
+-            std.mem.writeInt(u64, &len, field.len, .little);
++            mem.writeInt(u64, &len, field.len, .little);
+             h.update(&len);
+             h.update(field);
+         }
+@@ -42,7 +43,7 @@ pub const Hit = struct {
+ 
+ /// Borrow the directory so callers can share a store across sessions.
+ pub const ArtifactCache = struct {
+-    a: std.mem.Allocator,
++    a: mem.Allocator,
+     io: Io,
+     dir: Io.Dir,
+ 
+@@ -131,7 +132,108 @@ fn readCompilerId(io: Io) !ValId {
+     defer file.close(io);
+     const mapping = try os_fast.mapReadOnly(file, io, try file.length(io));
+     defer os_fast.releaseMapping(mapping);
+-    return extents.hash(mapping);
++    // The linker made it from all bytes of the program. Only the pages with the headers and the note are read.
++    return extents.hash(elfBuildId(mapping) orelse mapping);
++}
++
++/// A shorter one is not a digest that can stand for the whole file.
++const build_id_bytes_min = 16;
++
++/// The build id in the notes of a little-endian 64-bit ELF file. Null where there is none that can be trusted to name
++/// the file: the caller then takes all bytes.
++fn elfBuildId(file: Bytes) ?Bytes {
++    const header_bytes = 64;
++    const row_bytes = 56;
++    const note_segment = 4;
++    if (file.len < header_bytes) return null;
++    if (!mem.eql(u8, file[0..6], "\x7fELF\x02\x01")) return null;
++    if (mem.readInt(u16, file[54..56], .little) != row_bytes) return null;
++    const table = mem.readInt(u64, file[32..40], .little);
++    const count = mem.readInt(u16, file[56..58], .little);
++    const rows = part(file, table, @as(u64, count) * row_bytes) orelse return null;
++    for (0..count) |i| {
++        const row = rows[i * row_bytes ..][0..row_bytes];
++        if (mem.readInt(u32, row[0..4], .little) != note_segment) continue;
++        // Notes of properties are aligned to 8 and never have a build id.
++        if (mem.readInt(u64, row[48..56], .little) > 4) continue;
++        const offset = mem.readInt(u64, row[8..16], .little);
++        const size = mem.readInt(u64, row[32..40], .little);
++        if (buildIdIn(part(file, offset, size) orelse return null)) |id| return id;
++    }
++    return null;
++}
++
++fn buildIdIn(notes: Bytes) ?Bytes {
++    const head_bytes = 12;
++    const gnu_build_id = 3;
++    var rest = notes;
++    // Each turn takes at least a head from `rest`.
++    while (rest.len >= head_bytes) {
++        const name_bytes = mem.readInt(u32, rest[0..4], .little);
++        const id_bytes = mem.readInt(u32, rest[4..8], .little);
++        const kind = mem.readInt(u32, rest[8..12], .little);
++        const id_at = head_bytes + mem.alignForward(u64, name_bytes, 4);
++        const name = part(rest, head_bytes, name_bytes) orelse return null;
++        const id = part(rest, id_at, id_bytes) orelse return null;
++        if (kind == gnu_build_id and mem.eql(u8, name, "GNU\x00")) {
++            return if (id.len >= build_id_bytes_min) id else null;
++        }
++        const next = id_at + mem.alignForward(u64, id_bytes, 4);
++        if (next >= rest.len) return null;
++        rest = rest[@intCast(next)..];
++    }
++    return null;
++}
++
++fn part(file: Bytes, offset: u64, size: u64) ?Bytes {
++    if (offset > file.len) return null;
++    if (size > file.len - offset) return null;
++    return file[@intCast(offset)..][0..@intCast(size)];
++}
++
++test "store compiler identity takes a whole ELF build id and nothing less" {
++    const t = std.testing;
++    const Fixture = struct {
++        const notes_at = 64 + 56;
++        const other = "\x04\x00\x00\x00\x04\x00\x00\x00\x01\x00\x00\x00GNU\x00abcd";
++        const head = "\x04\x00\x00\x00\x14\x00\x00\x00\x03\x00\x00\x00GNU\x00";
++        const id_at = notes_at + other.len + head.len;
++
++        fn file(id: *const [20]u8) [id_at + 20]u8 {
++            var out: [id_at + 20]u8 = @splat(0);
++            out[0..6].* = "\x7fELF\x02\x01".*;
++            mem.writeInt(u64, out[32..40], 64, .little);
++            mem.writeInt(u16, out[54..56], 56, .little);
++            mem.writeInt(u16, out[56..58], 1, .little);
++            const row = out[64..][0..56];
++            mem.writeInt(u32, row[0..4], 4, .little);
++            mem.writeInt(u64, row[8..16], notes_at, .little);
++            mem.writeInt(u64, row[32..40], out.len - notes_at, .little);
++            mem.writeInt(u64, row[48..56], 4, .little);
++            out[notes_at..][0 .. other.len + head.len].* = (other ++ head).*;
++            out[id_at..][0..20].* = id.*;
++            return out;
++        }
++    };
++    const good = Fixture.file("0123456789abcdefghij");
++    try t.expectEqualStrings("0123456789abcdefghij", elfBuildId(&good).?);
++    const next = Fixture.file("0123456789abcdefghiJ");
++    try t.expect(!mem.eql(u8, elfBuildId(&good).?, elfBuildId(&next).?));
++    // A file that ends early has no id, wherever it ends.
++    for (0..good.len) |len| try t.expectEqual(null, elfBuildId(good[0..len]));
++
++    var short = good;
++    mem.writeInt(u32, short[Fixture.id_at - 12 ..][0..4], 8, .little);
++    try t.expectEqual(null, elfBuildId(&short));
++    var unnamed = good;
++    unnamed[Fixture.id_at - 4] = 'X';
++    try t.expectEqual(null, elfBuildId(&unnamed));
++    var far = good;
++    mem.writeInt(u64, far[64 + 8 ..][0..8], std.math.maxInt(u64), .little);
++    try t.expectEqual(null, elfBuildId(&far));
++    var big_endian = good;
++    big_endian[5] = 2;
++    try t.expectEqual(null, elfBuildId(&big_endian));
+ }
+ 
+ pub const cloneOrCopyFile = os_fast.cloneOrCopyFile;
+@@ -140,7 +242,7 @@ test "store allocation failures leave a missing or complete artifact" {
+     try std.testing.checkAllAllocationFailures(std.testing.allocator, putAndRead, .{});
+ }
+ 
+-fn putAndRead(a: std.mem.Allocator) !void {
++fn putAndRead(a: mem.Allocator) !void {
+     const t = std.testing;
+     var tmp = t.tmpDir(.{});
+     defer tmp.cleanup();
+diff --git a/compiler/src/store/growing_file.zig b/compiler/src/store/growing_file.zig
+index 2db872a..0c9611f 100644
+--- a/compiler/src/store/growing_file.zig
++++ b/compiler/src/store/growing_file.zig
+@@ -13,6 +13,8 @@ pub const Growing = struct {
+     atomic: Io.File.Atomic,
+     memory: []align(std.heap.page_size_min) u8 = &.{},
+     len: usize = 0,
++    /// Whether `publish` waits for the disk. If not, a power cut can leave the name without the bytes.
++    sync: bool = true,
+ 
+     pub const Error = error{ NoSpaceLeft, NoPreallocation } || Io.File.SetLengthError || posix.MMapError;
+ 
+@@ -89,7 +91,7 @@ pub const Growing = struct {
+         if (self.memory.len != 0) try posix.msync(self.memory, posix.MSF.ASYNC);
+         self.unmap();
+         try self.atomic.file.setLength(self.io, self.len);
+-        try publication.replace(self.io, &self.atomic, true);
++        try publication.replace(self.io, &self.atomic, self.sync);
+     }
+ };
+ 
+diff --git a/compiler/src/store/heap_image.zig b/compiler/src/store/heap_image.zig
+index cf32d7b..f77252e 100644
+--- a/compiler/src/store/heap_image.zig
++++ b/compiler/src/store/heap_image.zig
+@@ -449,6 +449,18 @@ fn seal(io: Io, dir: Io.Dir, name: []const u8, file: Io.File, right: u64) !void
+     try publication.write(io, dir, try sealName(&buf, name), &.{dense.one(&it)}, .{ .kind = .private });
+ }
+ 
++/// Seals the image `name` if it still has the sum `right`. Another build may have replaced it since, and that image is
++/// checked by whoever opens it. No seal may outlive the bytes in a power cut, so they reach the disk first: `sync` says
++/// that nobody saw to that yet.
++pub fn settle(io: Io, dir: Io.Dir, name: []const u8, right: u64, sync: bool) !void {
++    const file = try dir.openFile(io, name, .{});
++    defer file.close(io);
++    var head: Header = undefined;
++    if (try file.readPositionalAll(io, mem.asBytes(&head), 0) != @sizeOf(Header) or head.sum != right) return;
++    if (sync) try publication.order(io, file);
++    try seal(io, dir, name, file, right);
++}
++
+ fn sealed(io: Io, dir: Io.Dir, name: []const u8, file: Io.File, right: u64) !bool {
+     var buf: SealName = .{};
+     var bytes: [@sizeOf(Seal) + 1]u8 = undefined;
+@@ -546,6 +558,12 @@ pub fn Image(comptime T: type, comptime Errors: type, comptime layer: comptime_i
+         /// Null when there is none. An error names what is wrong with the one there is.
+         /// `a` stands where the saved values held an allocator.
+         pub fn open(io: Io, dir: Io.Dir, name: []const u8, key: Key, a: A) !?@This() {
++            return openKnown(io, dir, name, key, a, null);
++        }
++
++        /// `known` is the sum of the image that this process just wrote. That one needs no seal to be trusted, and gets
++        /// none here.
++        pub fn openKnown(io: Io, dir: Io.Dir, name: []const u8, key: Key, a: A, known: ?u64) !?@This() {
+             if (builtin.os.tag == .windows) return error.GapImageMapping;
+             const file = dir.openFile(io, name, .{
+                 .lock = .shared,
+@@ -572,8 +590,10 @@ pub fn Image(comptime T: type, comptime Errors: type, comptime layer: comptime_i
+             if (head.magic != magic or head.len != size) return error.TornImage;
+             if (!mem.eql(u8, &head.key, &key)) return error.OtherImage;
+             if (@intFromPtr(memory.ptr) != baseOf(layer)) return error.ImageAddressTaken;
+-            if (!try sealed(io, dir, name, file, head.sum)) {
++            if (known != head.sum and !try sealed(io, dir, name, file, head.sum)) {
+                 if (head.sum != sum(memory)) return error.TornImage;
++                // Its writer may have ended before the disk had it.
++                try publication.order(io, file);
+                 try seal(io, dir, name, file, head.sum);
+             }
+             const sites = @as([*]const u64, @ptrCast(@alignCast(memory.ptr + head.allocators)))[0..head.allocators_len];
+@@ -632,6 +652,28 @@ pub fn Image(comptime T: type, comptime Errors: type, comptime layer: comptime_i
+             root: *const T,
+             expected: usize,
+         ) !usize {
++            const made = try put(above, strange, below, a, io, dir, name, key, root, expected, true);
++            try settle(io, dir, name, made.sum, false);
++            return made.size;
++        }
++
++        pub const Made = struct { size: usize, sum: u64 };
++
++        /// As `save`, but without a seal. Without `sync` it does not wait for the disk either: the caller leaves that
++        /// and the seal to `settle`, and until then whoever opens the image adds it up.
++        pub fn put(
++            above: anytype,
++            strange: *?anyerror,
++            below: []const []const u8,
++            a: A,
++            io: Io,
++            dir: Io.Dir,
++            name: []const u8,
++            key: Key,
++            root: *const T,
++            expected: usize,
++            sync: bool,
++        ) !Made {
+             var w: Writer(@TypeOf(above), Errors, layer) = .{
+                 .a = a,
+                 .above = above,
+@@ -639,24 +681,50 @@ pub fn Image(comptime T: type, comptime Errors: type, comptime layer: comptime_i
+                 .file = try .init(io, dir, name, expected),
+             };
+             defer w.deinit();
++            w.file.sync = sync;
+             const own = w.image(key, T, root) catch |err| {
+                 strange.* = w.strange;
+                 return err;
+             };
+-            // A power cut cannot leave the name without the bytes, so the seal below stays true.
++            // With `sync` a power cut cannot leave the name without the bytes, so a seal stays true.
+             try w.file.publish();
+-            const file = try dir.openFile(io, name, .{});
+-            defer file.close(io);
+-            // Another build may have replaced it since. That image is checked by whoever opens it.
+-            var head: Header = undefined;
+-            if (try file.readPositionalAll(io, mem.asBytes(&head), 0) == @sizeOf(Header) and head.sum == own) {
+-                try seal(io, dir, name, file, own);
+-            }
+-            return w.file.len;
++            return .{ .size = w.file.len, .sum = own };
+         }
+     };
+ }
+ 
++test "store.heap_image an image that did not wait for the disk has no seal until it is settled" {
++    if (builtin.os.tag == .windows) return error.SkipZigTest;
++    const t = std.testing;
++    const Root = struct { words: []const u64 };
++    const Saved = Image(Root, error{Unused}, 9);
++    var tmp = t.tmpDir(.{});
++    defer tmp.cleanup();
++    const key: Key = @splat(7);
++    const words = [_]u64{ 1, 2, 3, 4, 5, 6, 7, 8, 9 };
++    const root: Root = .{ .words = &words };
++    var strange: ?anyerror = null;
++    const made = try Saved.put({}, &strange, &.{}, t.allocator, t.io, tmp.dir, "x", key, &root, 0, false);
++    // Its writer goes on with it at once, and that says nothing about the disk.
++    const own = (try Saved.openKnown(t.io, tmp.dir, "x", key, t.allocator, made.sum)).?;
++    own.close();
++    try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "x.seal", .{}));
++    // What a power cut can leave: the name with other bytes. The end of the file is padding.
++    {
++        const file = try tmp.dir.openFile(t.io, "x", .{ .mode = .read_write });
++        defer file.close(t.io);
++        try file.writePositionalAll(t.io, "torn", made.size - 4);
++        try t.expectError(error.TornImage, Saved.open(t.io, tmp.dir, "x", key, t.allocator));
++        try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "x.seal", .{}));
++        try file.writePositionalAll(t.io, &@as([4]u8, @splat(0)), made.size - 4);
++    }
++    try settle(t.io, tmp.dir, "x", made.sum, true);
++    try tmp.dir.access(t.io, "x.seal", .{});
++    const later = (try Saved.open(t.io, tmp.dir, "x", key, t.allocator)).?;
++    defer later.close();
++    try t.expectEqualSlices(u64, &words, later.root.words);
++}
++
+ test "store.heap_image a mapped copy equals the original and can grow" {
+     if (builtin.os.tag == .windows) return error.SkipZigTest;
+     const t = std.testing;
