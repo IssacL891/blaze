@@ -1,0 +1,291 @@
+diff --git a/compiler/src/cas.zig b/compiler/src/cas.zig
+index a6d8d66..682153c 100644
+--- a/compiler/src/cas.zig
++++ b/compiler/src/cas.zig
+@@ -20,6 +20,34 @@ pub fn hashRaw(data: []const u8) ContentId {
+     return out;
+ }
+ 
++/// Below this, starting threads costs more than it saves.
++const parallel_bytes_min = 1 << 20;
++
++/// The digest of `hashRaw`, with the subtrees of a large input shared among the threads of `io`.
++pub fn hashRawParallel(a: mem.Allocator, io: std.Io, data: []const u8) !ContentId {
++    if (data.len < parallel_bytes_min) return hashRaw(data);
++    var out: ContentId = undefined;
++    try Blake3.hashParallel(data, &out, .{}, a, io);
++    return out;
++}
++
++test "a parallel content hash equals the serial one" {
++    const chunk = 1024;
++    const mib = 1024 * chunk;
++    const data = try testing.allocator.alloc(u8, 8 * mib + chunk + 1);
++    defer testing.allocator.free(data);
++    var random: std.Random.DefaultPrng = .init(0);
++    random.random().bytes(data);
++    const edges = [_]usize{ 0, chunk, 2 * chunk, 64 * chunk, mib, 2 * mib, 3 * mib, 4 * mib, 8 * mib, data.len - 1 };
++    for (edges) |edge| {
++        for ([_]usize{ edge -| 1, edge, edge + 1 }) |size_bytes| {
++            const part = data[0..size_bytes];
++            const parallel = try hashRawParallel(testing.allocator, testing.io, part);
++            try testing.expectEqualSlices(u8, &hashRaw(part), &parallel);
++        }
++    }
++}
++
+ pub fn idEql(a: ContentId, b: ContentId) bool {
+     return mem.eql(u8, &a, &b);
+ }
+diff --git a/compiler/src/codegen/mfunc.zig b/compiler/src/codegen/mfunc.zig
+index 5ffce25..1a9132d 100644
+--- a/compiler/src/codegen/mfunc.zig
++++ b/compiler/src/codegen/mfunc.zig
+@@ -22,6 +22,7 @@ pub const Op = enum(u8) {
+     folded, // scheduled at its sole consumer
+     cmp_branch,
+     cmp_select,
++    cmp_add, // a sum with the answer of an unsigned comparison, which is the carry
+     cmp_value, // joined comparisons whose truth value is the result
+     cmp_flags, // no result but the flags, which every reader still finds
+     flag_branch, // asks the flags that an earlier row left
+diff --git a/compiler/src/codegen/x86_64.zig b/compiler/src/codegen/x86_64.zig
+index 43af1db..03323c1 100644
+--- a/compiler/src/codegen/x86_64.zig
++++ b/compiler/src/codegen/x86_64.zig
+@@ -1121,6 +1121,21 @@ fn selectScalar(c: *const Lower) !Selected {
+                 }
+                 continue;
+             }
++            if (inst_ops[u] == .add and
++                tys[u] == .u64 and
++                m.op(u) == .add and
++                m.get(u).shift.amount == 0 and
++                sel.dispAt(u) == null and
++                (lhs[u] == i) != (rhs[u] == i) and
++                comparesByCarry(f, i))
++            {
++                const other = if (lhs[u] == i) rhs[u] else lhs[u];
++                if (inst_ops[other] != .const_u64 and survive(c, m, .{ lhs[i], rhs[i] }, i, u)) {
++                    m.set(i, .{ .op = .folded });
++                    m.set(u, .{ .op = .cmp_add, .lhs = .of(i), .rhs = .of(other) });
++                }
++                continue;
++            }
+             if (inst_ops[i] == .bit_and and
+                 tys[i] != .u16 and
+                 m.op(i) == .and_ and
+@@ -1720,6 +1735,34 @@ fn emitCmov(c: *Lower, cc: Cond, dst: Loc, ty: ssa.IrType, t_val: u32, f_val: u3
+     return target;
+ }
+ 
++/// Whether `emitCompare` leaves the answer, or its opposite, in the carry. It turns a comparison round for a constant on
++/// the left, so `a < b` has the carry only without one, and `constant <= b` only with one.
++fn comparesByCarry(f: *const ssa.Function, i: u32) bool {
++    const x = f.insts.get(i);
++    if (x.op != .cmp_ult and x.op != .cmp_ule) return false;
++    const types = f.insts.items(.ty);
++    if (types[x.lhs] != .u64 or types[x.rhs] != .u64) return false;
++    const inst_ops = f.insts.items(.op);
++    if (x.op == .cmp_ult) return inst_ops[x.lhs] != .const_u64;
++    return inst_ops[x.rhs] != .const_u64 and imm32(f, x.lhs) != null;
++}
++
++/// `other + (a < b)`: the comparison leaves its answer in the carry, and nothing between the two changes the flags.
++fn emitCarryAdd(c: *Lower, machine: *const Selected, compare: u32, other: u32, dst: Loc) CodegenError!Reg {
++    assert(!c.strict);
++    assert(comparesByCarry(c.f, compare));
++    const cc = try emitCompare(c, machine, compare, c.f.insts.get(compare));
++    const target: Reg = if (isGpReg(dst)) reg(dst) else .rax;
++    try c.readNoFlags(other, target);
++    switch (cc) {
++        .b => try enc.adcImm64(c.b, c.a, target, 0),
++        // Without a carry the answer is yes: `other + 1 - carry`.
++        .ae => try enc.sbbImm64(c.b, c.a, target, -1),
++        else => unreachable,
++    }
++    return target;
++}
++
+ fn emitShift(c: *Lower, i: usize, x: ssa.Inst, narrow32_src: ?u32) CodegenError!Reg {
+     const a = c.a;
+     const b = c.b;
+@@ -4252,6 +4295,14 @@ const Lower = struct {
+                 ssa_inst.rhs,
+                 ssa_inst.aux,
+             );
++        } else if (selected.op == .cmp_add) {
++            result = try emitCarryAdd(
++                lowering,
++                machine,
++                selected.lhs.id(),
++                selected.rhs.id(),
++                lowering.loc[inst_index],
++            );
+         } else if (selected.op == .sbfx) {
+             result = try emitSbfx(lowering, machine, inst_index, selected, lowering.loc[inst_index]);
+         } else if (selected.op == .ldr_index or selected.op == .str_index) {
+diff --git a/compiler/src/codegen/x86_64/enc.zig b/compiler/src/codegen/x86_64/enc.zig
+index 94e2f6d..ddbc4cc 100644
+--- a/compiler/src/codegen/x86_64/enc.zig
++++ b/compiler/src/codegen/x86_64/enc.zig
+@@ -448,6 +448,16 @@ pub fn addImm64(b: Buf, a: Allocator, dst: Reg, v: i32) !void {
+     try alu(b, a, 0, dst, v);
+ }
+ 
++/// `dst + v + carry`.
++pub fn adcImm64(b: Buf, a: Allocator, dst: Reg, v: i32) !void {
++    try alu(b, a, 2, dst, v);
++}
++
++/// `dst - v - carry`.
++pub fn sbbImm64(b: Buf, a: Allocator, dst: Reg, v: i32) !void {
++    try alu(b, a, 3, dst, v);
++}
++
+ pub fn subImm64(b: Buf, a: Allocator, dst: Reg, v: i32) !void {
+     try alu(b, a, 5, dst, v);
+ }
+diff --git a/compiler/src/codegen/x86_64/regalloc_decode.zig b/compiler/src/codegen/x86_64/regalloc_decode.zig
+index ddac5c6..9c74687 100644
+--- a/compiler/src/codegen/x86_64/regalloc_decode.zig
++++ b/compiler/src/codegen/x86_64/regalloc_decode.zig
+@@ -750,6 +750,8 @@ fn instruction(r: *Reader) ?Step {
+                 else
+                     .{ .kind = .op, .rd = rm, .a = rm, .flags_out = true },
+                 1, 4, 6 => .{ .kind = .op, .rd = rm, .a = rm, .flags_out = true },
++                // `adc` and `sbb`.
++                2, 3 => .{ .kind = .op, .rd = rm, .a = rm, .flags_in = true, .flags_out = true },
+                 7 => .{ .kind = .op, .a = rm, .flags_out = true },
+                 else => null,
+             };
+diff --git a/compiler/src/project/commands.zig b/compiler/src/project/commands.zig
+index 746339f..5bb1fb8 100644
+--- a/compiler/src/project/commands.zig
++++ b/compiler/src/project/commands.zig
+@@ -1558,6 +1558,28 @@ pub const BuildOptions = struct {
+     }
+ };
+ 
++/// `file` as a path that is the same from every directory. Null where the current directory has no path.
++fn outputPlace(a: A, io: Io, file: S) !?S {
++    if (fs.path.isAbsolute(file)) return file;
++    const here_dir = Io.Dir.cwd().realPathFileAlloc(io, ".", a) catch |err|
++        return if (err == error.OutOfMemory) err else null;
++    const place = try fs.path.join(a, &.{ here_dir, file });
++    debug.assert(fs.path.isAbsolute(place));
++    return place;
++}
++
++test "the output of a build has one name from every directory" {
++    const t = testing;
++    var arena = heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const root = try Io.Dir.cwd().realPathFileAlloc(t.io, ".", a);
++    const absolute = try fs.path.join(a, &.{ root, "out", "app" });
++    const relative = try fs.path.join(a, &.{ "out", "app" });
++    try t.expectEqualStrings(absolute, (try outputPlace(a, t.io, relative)).?);
++    try t.expectEqualStrings(absolute, (try outputPlace(a, t.io, absolute)).?);
++}
++
+ /// Writes the package's programs, once every body is checked. Statuses are those of `check`.
+ pub fn build(io: Io, given: BuildOptions, w: *Io.Writer) !u8 {
+     return buildRows(io, given, w, null);
+@@ -2326,13 +2348,19 @@ pub fn make(
+     }
+     var built: Built = .{ .what = try optimization.identity(a, try build_options.identity(a, target)) };
+     if (build_options.script_inputs) |trace| trace.options = built.what;
+-    // The library of a caller has no record of what it used, and `-o` is a place from the current directory.
++    // A record names the program of `-o` by a path that is the same from every directory.
++    const output: ?S = if (build_options.output) |file|
++        if (build_options.tests or build_options.module != null) null else try outputPlace(a, io, file)
++    else
++        null;
++    if (output) |file| built.what = try fmt.allocPrint(a, "{s}\noutput {s}", .{ built.what, file });
++    // The library of a caller has no record of what it used.
+     // A reused executable has no per-instance capability evidence.
+     const audit_caps = build_options.result != null or
+         build_options.limits.len != 0 or
+         build_options.caps_default != null;
+     const from: From = if (lib == null and
+-        build_options.output == null and
++        (build_options.output == null or output != null) and
+         optimization.map == null and
+         optimization.inventory == null and
+         build_options.explain == null and
+@@ -2360,7 +2388,7 @@ pub fn make(
+                 .status = 0,
+                 .dir = built.dir,
+                 .alone = built.alone,
+-                .programs = built.programs.made,
++                .programs = if (output != null) try a.dupe(S, &.{build_options.output.?}) else built.programs.made,
+                 .started = built.programs.started,
+                 .modules = built.programs.modules,
+                 .plan = built.test_plan,
+@@ -2720,7 +2748,7 @@ pub fn make(
+     if (status == 0 and loaded_package.report.status() == 0 and !linked and build_options.result == null) {
+         if (loaded_package.settling) |settlement| {
+             settlement.record.keep(a, loaded_package.library.?.uses, settlement.witness, &.{}, .{
+-                .made = made.items,
++                .made = if (output) |file| &.{file} else made.items,
+                 .started = started.items,
+                 .modules = modules.items,
+             }) catch |err| try messages.print(
+diff --git a/compiler/src/project/library_names.zig b/compiler/src/project/library_names.zig
+index e284ebb..167217d 100644
+--- a/compiler/src/project/library_names.zig
++++ b/compiler/src/project/library_names.zig
+@@ -287,8 +287,11 @@ test "rust.mono the key of the library's names holds every input" {
+             @TypeOf(o.profile) => .release,
+             else => &.{"other"},
+         };
+-        // The package's test targets and features do not change the standard library.
+-        if (comptime std.mem.endsWith(u8, field, "features") or std.mem.eql(u8, field, "testing")) {
++        // The package's test targets, features and profile do not change the standard library.
++        if (comptime std.mem.endsWith(u8, field, "features") or
++            std.mem.eql(u8, field, "testing") or
++            std.mem.eql(u8, field, "profile"))
++        {
+             try t.expectEqual(seen.keys()[0], try key(a, one, o, ""));
+         } else {
+             try seen.putNoClobber(a, try key(a, one, o, ""), {});
+diff --git a/compiler/src/rust/package/model.zig b/compiler/src/rust/package/model.zig
+index 3b99d10..f31e9f5 100644
+--- a/compiler/src/rust/package/model.zig
++++ b/compiler/src/rust/package/model.zig
+@@ -140,13 +140,15 @@ pub const Options = struct {
+         return .{ .host = machine, .target = target };
+     }
+ 
+-    /// For the packages of Rust's library, which has none of the features that a user names.
++    /// For the packages of Rust's library, which has none of the features that a user names. It is a release build under
++    /// every program (`front.vendored`), so programs of all profiles share what is known about it.
+     pub fn library(o: Options) Options {
+         var x = o;
+         x.testing = false;
+         x.features = &.{};
+         x.all_features = false;
+         x.default_features = true;
++        x.profile = .release;
+         return x;
+     }
+ };
+diff --git a/compiler/src/store/artifact_cache.zig b/compiler/src/store/artifact_cache.zig
+index 5cb2ca9..35bfe44 100644
+--- a/compiler/src/store/artifact_cache.zig
++++ b/compiler/src/store/artifact_cache.zig
+@@ -131,7 +131,12 @@ fn readCompilerId(io: Io) !ValId {
+     defer file.close(io);
+     const mapping = try os_fast.mapReadOnly(file, io, try file.length(io));
+     defer os_fast.releaseMapping(mapping);
+-    return extents.hash(mapping);
++    // Every command needs this before it can tell that nothing changed, and the program is large.
++    // The parallel hash takes no limit of its own, so a lower one than the machine has gets the serial hash.
++    if (try @import("../fast/work_pool.zig").requestedJobs()) |jobs| {
++        if (jobs < try std.Thread.getCpuCount()) return extents.hash(mapping);
++    }
++    return @import("../cas.zig").hashRawParallel(@import("../fast/general.zig").general, io, mapping);
+ }
+ 
+ pub const cloneOrCopyFile = os_fast.cloneOrCopyFile;
