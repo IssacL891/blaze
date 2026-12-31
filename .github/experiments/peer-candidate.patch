@@ -1,0 +1,206 @@
+diff --git a/compiler/src/codegen/x86_64.zig b/compiler/src/codegen/x86_64.zig
+index 43af1db..5bca102 100644
+--- a/compiler/src/codegen/x86_64.zig
++++ b/compiler/src/codegen/x86_64.zig
+@@ -434,7 +434,9 @@ fn matchMemCmp(
+         const sel_idx = u_idx + 1;
+         if (sel_idx >= inst_end) return null;
+         if (c.counts.len != 0 and c.counts[sel_idx] != .ordinary) return null;
++        // An `add` of the carry reads its comparison from registers.
+         if (machine.m.op(@intCast(sel_idx)) != .cmp_select or
++            c.f.insts.items(.op)[sel_idx] != .select or
+             machine.m.get(@intCast(sel_idx)).lhs.id() != u_idx)
+         {
+             return null;
+@@ -1121,6 +1123,24 @@ fn selectScalar(c: *const Lower) !Selected {
+                 }
+                 continue;
+             }
++            // `x + (a < b)` of a branchless partition, merge or count: the carry of `cmp a, b` is the bool.
++            // A constant `a` would swap the operands of `cmp`, and then the carry says something else.
++            if (inst_ops[i] == .cmp_ult and
++                inst_ops[lhs[i]] != .const_u64 and
++                inst_ops[u] == .add and
++                tys[u].byteWidth() == 8 and
++                m.op(u) == .add and
++                m.get(u).shift.amount == 0 and
++                sel.dispAt(u) == null and
++                sel.narrow32At(u) == null and
++                lhs[u] != rhs[u])
++            {
++                if (survive(c, m, .{ lhs[i], rhs[i] }, i, u)) {
++                    m.set(i, .{ .op = .folded });
++                    m.set(u, .{ .op = .cmp_select, .lhs = .of(i) });
++                }
++                continue;
++            }
+             if (inst_ops[i] == .bit_and and
+                 tys[i] != .u16 and
+                 m.op(i) == .and_ and
+@@ -1720,6 +1740,21 @@ fn emitCmov(c: *Lower, cc: Cond, dst: Loc, ty: ssa.IrType, t_val: u32, f_val: u3
+     return target;
+ }
+ 
++/// Lowers `other + (a < b)` after `cmp a, b`: the carry is the bool, so `adc` needs no register for it.
++fn emitAddCarry(c: *Lower, cc: Cond, dst: Loc, x: ssa.Inst, cmp_id: u32) CodegenError!Reg {
++    assert(!c.strict);
++    assert(x.op == .add);
++    assert(x.ty.byteWidth() == 8);
++    assert(x.lhs == cmp_id or x.rhs == cmp_id);
++    assert(x.lhs != x.rhs);
++    // Any other condition would not be the carry alone.
++    assert(cc == .b);
++    const target: Reg = if (isGpReg(dst)) reg(dst) else .rax;
++    try c.readNoFlags(if (x.lhs == cmp_id) x.rhs else x.lhs, target);
++    try enc.adcImm64(c.b, c.a, target, 0);
++    return target;
++}
++
+ fn emitShift(c: *Lower, i: usize, x: ssa.Inst, narrow32_src: ?u32) CodegenError!Reg {
+     const a = c.a;
+     const b = c.b;
+@@ -4244,14 +4279,17 @@ const Lower = struct {
+         } else if (selected.op == .cmp_select) {
+             const cmp_idx = selected.lhs.id();
+             const cc = try emitCompare(lowering, machine, cmp_idx, lowering.f.insts.get(cmp_idx));
+-            result = try emitCmov(
+-                lowering,
+-                cc,
+-                lowering.loc[inst_index],
+-                ssa_inst.ty,
+-                ssa_inst.rhs,
+-                ssa_inst.aux,
+-            );
++            result = if (ssa_inst.op == .add)
++                try emitAddCarry(lowering, cc, lowering.loc[inst_index], ssa_inst, cmp_idx)
++            else
++                try emitCmov(
++                    lowering,
++                    cc,
++                    lowering.loc[inst_index],
++                    ssa_inst.ty,
++                    ssa_inst.rhs,
++                    ssa_inst.aux,
++                );
+         } else if (selected.op == .sbfx) {
+             result = try emitSbfx(lowering, machine, inst_index, selected, lowering.loc[inst_index]);
+         } else if (selected.op == .ldr_index or selected.op == .str_index) {
+@@ -5352,6 +5390,89 @@ test "x86 direct lowering handles destructive self-xor, sub aliasing, mixed-widt
+     }
+ }
+ 
++test "x86 adds an unsigned comparison as the carry of its cmp" {
++    const t = testing;
++    const a = t.allocator;
++    var m = ssa.Module{};
++    defer m.deinit(a);
++
++    const Form = enum { right, left, const_right, const_left, same, below_or_equal, shared };
++    const forms = comptime std.enums.values(Form);
++    var ids: [forms.len]u32 = undefined;
++    for (forms, &ids) |form, *id| {
++        var b = try ssa.SsaBuilder.init(a, "count_below", &.{ .u64, .u64, .u64 }, .u64);
++        defer b.deinit();
++        b.switchToBlock(try b.createBlock());
++        const x = try b.param(0);
++        const y = try b.param(1);
++        const n = try b.param(2);
++        const sum = switch (form) {
++            .right => try b.add(n, try b.cmp(.cmp_ult, x, y)),
++            .left => try b.add(try b.cmp(.cmp_ult, x, y), n),
++            .const_right => try b.add(n, try b.cmp(.cmp_ult, x, try b.constU64(7))),
++            .const_left => try b.add(n, try b.cmp(.cmp_ult, try b.constU64(7), x)),
++            // The sum may take the register of an operand of the comparison.
++            .same => try b.add(x, try b.cmp(.cmp_ult, x, y)),
++            .below_or_equal => try b.add(n, try b.cmp(.cmp_ule, x, y)),
++            .shared => blk: {
++                const below = try b.cmp(.cmp_ult, x, y);
++                break :blk try b.mul(try b.add(n, below), try b.add(x, below));
++            },
++        };
++        try b.ret(sum);
++        id.* = try m.addFunction(a, try b.finish());
++    }
++
++    inline for ([_]CodegenMode{ .native, .native_windows }) |mode| {
++        var code = try compileModule(a, &m, mode);
++        defer code.deinit(a);
++        for (forms, ids) |form, id| {
++            const bytes = code.functionBytes(id);
++            const decoder = check.Decoder{ .code = bytes };
++            var pos: u32 = 0;
++            var carries: u32 = 0;
++            var sets: u32 = 0;
++            while (pos < bytes.len) {
++                const step = decoder.decode(pos).?;
++                try t.expect(step.kind != .cond);
++                if (step.flags_in and step.flags_out) carries += 1;
++                if (step.flags_in and !step.flags_out) sets += 1;
++                pos = step.next;
++            }
++            const fused = switch (form) {
++                .right, .left, .const_right, .same => true,
++                .const_left, .below_or_equal, .shared => false,
++            };
++            try t.expectEqual(@as(u32, @intFromBool(fused)), carries);
++            try t.expectEqual(@as(u32, @intFromBool(!fused)), sets);
++        }
++        if (comptime @import("builtin").cpu.arch == .x86_64) {
++            var arena = try @import("jit.zig").JitArena.load(a, &code);
++            defer arena.deinit();
++            const abi: lang.CallingConvention = if (mode == .native)
++                .{ .x86_64_sysv = .{} }
++            else
++                .{ .x86_64_win = .{} };
++            const values = [_]u64{ 0, 1, 6, 7, 8, 1 << 32, 1 << 63, math.maxInt(u64) };
++            for (forms, ids) |form, id| {
++                const run = try arena.getFn(*const fn (u64, u64, u64) callconv(abi) u64, id);
++                for (values) |x| for (values) |y| for ([_]u64{ 0, 41, math.maxInt(u64) }) |n| {
++                    const below: u64 = @intFromBool(x < y);
++                    const want = switch (form) {
++                        .right, .left => n +% below,
++                        .const_right => n +% @intFromBool(x < 7),
++                        .const_left => n +% @intFromBool(7 < x),
++                        .same => x +% below,
++                        .below_or_equal => n +% @intFromBool(x <= y),
++                        .shared => (n +% below) *% (x +% below),
++                    };
++                    try t.expectEqual(want, run(x, y, n));
++                };
++            }
++        }
++    }
++}
++
+ test "x86 branchless cmov select and fused cmp+select cover aliasing and all comparisons" {
+     const t = testing;
+     const a = t.allocator;
+diff --git a/compiler/src/codegen/x86_64/enc.zig b/compiler/src/codegen/x86_64/enc.zig
+index 94e2f6d..c1750bc 100644
+--- a/compiler/src/codegen/x86_64/enc.zig
++++ b/compiler/src/codegen/x86_64/enc.zig
+@@ -448,6 +448,11 @@ pub fn addImm64(b: Buf, a: Allocator, dst: Reg, v: i32) !void {
+     try alu(b, a, 0, dst, v);
+ }
+ 
++/// Adds `v` and the carry flag.
++pub fn adcImm64(b: Buf, a: Allocator, dst: Reg, v: i32) !void {
++    try alu(b, a, 2, dst, v);
++}
++
+ pub fn subImm64(b: Buf, a: Allocator, dst: Reg, v: i32) !void {
+     try alu(b, a, 5, dst, v);
+ }
+diff --git a/compiler/src/codegen/x86_64/regalloc_decode.zig b/compiler/src/codegen/x86_64/regalloc_decode.zig
+index ddac5c6..7869d15 100644
+--- a/compiler/src/codegen/x86_64/regalloc_decode.zig
++++ b/compiler/src/codegen/x86_64/regalloc_decode.zig
+@@ -750,6 +750,8 @@ fn instruction(r: *Reader) ?Step {
+                 else
+                     .{ .kind = .op, .rd = rm, .a = rm, .flags_out = true },
+                 1, 4, 6 => .{ .kind = .op, .rd = rm, .a = rm, .flags_out = true },
++                // `adc` reads the carry of the instruction before it.
++                2 => .{ .kind = .op, .rd = rm, .a = rm, .flags_in = true, .flags_out = true },
+                 7 => .{ .kind = .op, .a = rm, .flags_out = true },
+                 else => null,
+             };
